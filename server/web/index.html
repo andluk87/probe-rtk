@@ -228,6 +228,69 @@
       article.WARNING {
         border-color: var(--c);
       }
+      #polling {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 8px;
+        margin: 12px 0;
+        min-height: 30px;
+        font-size: 13px;
+      }
+      #polling strong {
+        color: var(--a);
+      }
+      #polling a {
+        background: #123b40;
+        padding: 6px 12px;
+        border-radius: 6px;
+        overflow-wrap: anywhere;
+      }
+      #polling a:hover {
+        text-decoration: underline;
+      }
+      article.polling {
+        border-color: var(--a);
+        box-shadow: 0 0 0 2px var(--a);
+      }
+      .tile-refresh,
+      .poll-label {
+        position: absolute;
+        top: 6px;
+        background: #0b1524ed;
+        border: 1px solid #536375;
+        color: #fff;
+        border-radius: 6px;
+      }
+      .tile-refresh {
+        right: 6px;
+        z-index: 2;
+        width: 30px;
+        height: 30px;
+        padding: 0;
+        font: 22px/1 system-ui;
+      }
+      .tile-refresh:hover:not(:disabled) {
+        background: var(--a);
+        color: #062328;
+      }
+      .tile-refresh:disabled {
+        color: #8e9ba8;
+        cursor: default;
+      }
+      .poll-label {
+        left: 6px;
+        max-width: calc(100% - 48px);
+        padding: 5px 7px;
+        font: 600 11px system-ui;
+        pointer-events: none;
+        z-index: 2;
+      }
+      .polling .poll-label {
+        background: var(--a);
+        color: #082725;
+        border-color: var(--a);
+      }
       article > div {
         display: flex;
         align-items: center;
@@ -469,6 +532,7 @@
             ><button id="full">⛶ На весь экран</button>
           </div>
           <div id="actions" class="row" style="margin-top: 12px"></div>
+          <div id="polling" hidden></div>
           <div id="tiles"></div>
           <div id="content"></div>
         </div>

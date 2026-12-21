@@ -27,6 +27,11 @@ create table if not exists users(name text primary key,salt,hash,role,prefs defa
 create table if not exists probes(id text primary key,name,site,iface,token unique,revision integer,restart integer);
 create table if not exists channels(id text primary key,probe,body);
 create index if not exists by_probe on channels(probe);
+create table if not exists channel_links(channel text primary key, slug text not null unique);
+create trigger if not exists remove_channel_link after delete on channels
+begin
+    delete from channel_links where channel=old.id;
+end;
 create table if not exists settings(id integer primary key,body);
 """)
 app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
@@ -214,6 +219,48 @@ def channels(i=None):
     ]
 
 
+TRANSLITERATION = str.maketrans(
+    dict(
+        zip(
+            "абвгдеёжзийклмнопрстуфхцчшщъыьэюя",
+            "a b v g d e yo zh z i y k l m n o p r s t u f kh ts ch sh shch _ y _ e yu ya".split(),
+            strict=True,
+        )
+    )
+)
+
+
+def slug_part(value, fallback):
+    text = value.lower().translate(TRANSLITERATION).replace("+", " plus ")
+    return re.sub("[^a-z0-9]+", "-", text).strip("-") or fallback
+
+
+def assign_link(channel_id, site, name):
+    # Allocate once so renamed channels and duplicate names keep stable bookmarks.
+    base = slug_part(site, "site") + "/" + slug_part(name, "channel")
+    slug = base
+    n = 1
+    while not q(
+        "insert into channel_links values(?,?) on conflict(slug) do nothing",
+        (channel_id, slug),
+    ).rowcount:
+        n += 1
+        slug = f"{base}-{n}"
+
+
+def backfill_links():
+    with db:
+        rows = q("""select c.id, p.site, c.body from channels c
+                  join probes p on p.id=c.probe
+                  left join channel_links l on l.channel=c.id
+                  where l.channel is null order by c.rowid""").fetchall()
+        for row in rows:
+            assign_link(row["id"], row["site"], json.loads(row["body"])["name"])
+
+
+backfill_links()
+
+
 @app.post("/api/probes", dependencies=[Depends(admin)])
 async def addprobe(b: Probe):
     token = secrets.token_urlsafe(32)
@@ -282,7 +329,7 @@ async def save(items: list[Channel]):
     ids = []
     with db:
         for c in items:
-            getprobe(c.probe)
+            probe = getprobe(c.probe)
             changed.add(c.probe)
             if c.id:
                 old = q("select probe from channels where id=?", (c.id,)).fetchone()
@@ -291,9 +338,10 @@ async def save(items: list[Channel]):
                 changed.add(old[0])
             else:
                 c.id = uid()
+                assign_link(c.id, probe["site"], c.name)
             ids.append(c.id)
             q(
-                "insert or replace into channels values(?,?,?)",
+                "insert into channels values(?,?,?) on conflict(id) do update set probe=excluded.probe, body=excluded.body",
                 (c.id, c.probe, c.model_dump_json()),
             )
         for i in changed:
@@ -448,6 +496,7 @@ def snapshot():
         i = row["id"]
         h = health.get(i, {})
         probes[i] = dict(**row, **h, online=now - h.get("last", 0) < 15)
+    links = dict(q("select channel,slug from channel_links"))
     out = []
     for c in channels():
         p = probes[c["probe"]]
@@ -463,6 +512,7 @@ def snapshot():
         if status == "ONLINE" and (not shot or images.get(k, (None,))[0] != shot):
             status = "WARNING"
         c.update(
+            slug=links.get(k, k),
             status=status,
             measured=m.get("time"),
             next_poll=m.get("next_poll") if reporting else None,

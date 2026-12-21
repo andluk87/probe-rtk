@@ -221,17 +221,29 @@ function badge(status) {
   );
 }
 const routes = ["wall", "probes", "channels", "settings"];
-const channelUrl = (id) => "#/channels/" + id;
+const channelUrl = (channel) => "#/channels/" + channel.slug;
+function pollState(c) {
+  const p = probes[c.probe];
+  if (!c.enabled) return "Мониторинг отключён";
+  if (!p.online) return "Пробник отключён";
+  if (!p.stats?.on_demand) return "Нужно обновить пробник";
+  if (c.active) return "Идёт опрос";
+  if (c.queued) return "В очереди";
+  return "";
+}
 const stamp = (t) => (t ? new Date(t * 1000).toLocaleString("ru-RU") : "—");
-function detail(id) {
+function detail(path) {
   const box = $("detail");
-  const c = state.channels.find((x) => x.id === id);
+  const c = state.channels.find((x) => x.slug === path || x.id === path);
   if (!c) {
     delete box.dataset.id;
     box.innerHTML =
       '<a class="link" href="#/channels">Все каналы</a><p>Канал не найден</p>';
     return;
   }
+  const id = c.id;
+  if (location.hash !== channelUrl(c))
+    history.replaceState(null, "", channelUrl(c));
   const p = probes[c.probe];
   document.title = c.name + " · IPTV Monitor";
   if (box.dataset.id !== id) {
@@ -262,20 +274,10 @@ function detail(id) {
       stamp(c.shot) +
       "</time>";
   }
-  const can = p.online && c.enabled && p.stats?.on_demand;
+  const reason = pollState(c);
   $("refresh").hidden = !admin;
-  $("refresh").disabled = !can || c.queued || c.active;
-  $("feedback").textContent = !p.online
-    ? "Пробник отключён"
-    : !c.enabled
-      ? "Мониторинг отключён"
-      : !p.stats?.on_demand
-        ? "Нужно обновить пробник"
-        : c.active
-          ? "Получаем данные…"
-          : c.queued
-            ? "В очереди"
-            : c.error || "";
+  $("refresh").disabled = !!reason;
+  $("feedback").textContent = reason || c.error || "";
   const facts = [
     ["Статус", badge(c.status)],
     [
@@ -300,7 +302,8 @@ function detail(id) {
 function render() {
   if (!state) return;
   let { channels, settings, probes: sites } = state;
-  const [route, id] = location.hash.slice(2).split("/");
+  const [route, ...parts] = location.hash.slice(2).split("/");
+  const id = parts.join("/");
   page = Math.max(0, routes.indexOf(route));
   document.title = pages[page] + " · IPTV Monitor";
   if ($("nav").dataset.page !== String(page)) {
@@ -369,7 +372,29 @@ function render() {
   $("actions").innerHTML = "";
   let html = "";
   if (page !== 0) $("tiles").replaceChildren();
+  $("polling").hidden = page !== 0;
   if (page === 0) {
+    const active = channels.filter((c) => c.active && probes[c.probe].online);
+    const activity = active.length
+      ? active
+          .map(
+            (c) =>
+              '<a href="' +
+              channelUrl(c) +
+              '">' +
+              esc(probes[c.probe].name) +
+              " · " +
+              esc(c.name) +
+              "</a>",
+          )
+          .join("")
+      : "<small>Ожидание следующего опроса</small>";
+    if ($("polling").dataset.list !== activity) {
+      $("polling").dataset.list = activity;
+      $("polling").innerHTML =
+        (active.length ? "<strong>Сейчас опрашивается</strong>" : "") +
+        activity;
+    }
     $("tiles").style.setProperty("--cols", $("cols").value);
     let ids = new Set(rows.map((c) => "t" + c.id));
     for (let el of [...$("tiles").children]) if (!ids.has(el.id)) el.remove();
@@ -383,6 +408,7 @@ function render() {
         $("tiles").insertBefore(el, $("tiles").children[j] || null);
       let key = JSON.stringify([
         c.name,
+        c.slug,
         c.status,
         c.shot,
         c.ip,
@@ -397,7 +423,7 @@ function render() {
         el.title = c.status + " " + c.error;
         el.innerHTML =
           '<a class="open-channel" href="' +
-          channelUrl(c.id) +
+          channelUrl(c) +
           '" aria-label="' +
           esc(c.name) +
           '"></a><figure>' +
@@ -422,7 +448,26 @@ function render() {
           c.ip +
           ":" +
           c.port +
-          "</small></footer>";
+          "</small></footer>" +
+          '<em class="poll-label" hidden></em>' +
+          (admin
+            ? '<button type="button" class="tile-refresh" data-action="refresh" data-id="' +
+              c.id +
+              '" aria-label="Обновить кадр — ' +
+              esc(c.name) +
+              '">↻</button>'
+            : "");
+      }
+      const reason = pollState(c);
+      const polling = c.active && probes[c.probe].online;
+      el.classList.toggle("polling", polling);
+      const label = el.querySelector(".poll-label");
+      label.hidden = !polling && !c.queued;
+      label.textContent = reason;
+      const refresh = el.querySelector(".tile-refresh");
+      if (refresh) {
+        refresh.disabled = !!reason;
+        refresh.title = reason || "Обновить кадр и данные";
       }
       el.querySelector("span").textContent =
         Number(c.rate).toFixed(2) + " Мбит/с";
@@ -497,7 +542,7 @@ function render() {
         "",
       ],
       rows.map((c) => [
-        '<a href="' + channelUrl(c.id) + '">' + esc(c.name) + "</a>",
+        '<a href="' + channelUrl(c) + '">' + esc(c.name) + "</a>",
         esc(probes[c.probe].name),
         c.protocol + "://" + c.ip + ":" + c.port,
         esc(c.source || "—") + " / " + esc(c.iface || "—"),
