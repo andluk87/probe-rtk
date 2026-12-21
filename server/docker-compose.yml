@@ -2,6 +2,7 @@ name: iptv-center
 services:
   server:
     image: iptv-monitor-server:latest
+    pull_policy: build
     build: .
     user: "${APP_USER:-0:0}"
     restart: unless-stopped

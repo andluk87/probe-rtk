@@ -1,6 +1,7 @@
 import asyncio, base64, hashlib, hmac, ipaddress, json, os, re, secrets, sqlite3, subprocess, sys, time
 from pathlib import Path
 from typing import Literal
+import math
 from fastapi import (
     FastAPI,
     HTTPException,
@@ -11,7 +12,7 @@ from fastapi import (
     Depends,
 )
 from fastapi.responses import FileResponse
-from pydantic import BaseModel, Field, IPvAnyAddress
+from pydantic import BaseModel, Field
 import uvicorn
 
 os.umask(0o077)
@@ -296,12 +297,27 @@ async def index():
 
 @app.get("/api/frame/{i}")
 async def frame(i: str, a=Depends(auth)):
-    if i not in images:
+    if i not in images or live.get(i, {}).get("status") != "ONLINE":
         raise HTTPException(404)
     return Response(
         images[i][1],
         media_type="image/jpeg",
         headers={"Cache-Control": "private, no-store"},
+    )
+
+
+@app.get("/api/ready")
+async def ready(r: Request):
+    token = digest(r.headers.get("authorization", "").removeprefix("Bearer "))
+    row = q("select id,revision from probes where token=?", (token,)).fetchone()
+    if not row:
+        raise HTTPException(401)
+    h = health.get(row["id"], {})
+    return dict(
+        ready=row["id"] in connections
+        and time.time() - h.get("last", 0) < 15
+        and h.get("ack") == row["revision"],
+        rev=row["revision"],
     )
 
 
@@ -349,7 +365,23 @@ async def agent(ws: WebSocket):
                     raw = base64.b64decode(m.pop("jpeg"), validate=True)
                     if raw.startswith(b"\xff\xd8") and len(raw) <= 1500000:
                         images[k] = (m["shot"], raw)
-                live[k] = m
+                if m.get("status") not in {"UNKNOWN", "ONLINE", "OFFLINE", "WARNING"}:
+                    raise ValueError()
+                if not isinstance(m.get("rate"), (int, float)) or not math.isfinite(
+                    m["rate"]
+                ):
+                    raise ValueError()
+                if m.get("shot") is not None and not isinstance(
+                    m["shot"], (int, float)
+                ):
+                    raise ValueError()
+                live[k] = dict(
+                    status=m["status"],
+                    rate=m["rate"],
+                    shot=m.get("shot"),
+                    time=m.get("time"),
+                    error=str(m.get("error", ""))[:300],
+                )
             await ws.send_json({"ok": True})
     except (WebSocketDisconnect, TimeoutError, ValueError, KeyError, RuntimeError):
         pass
@@ -373,9 +405,10 @@ def snapshot():
         k = c["id"]
         m = live.get(k, {})
         status = m.get("status", "UNKNOWN")
+        reporting = c["enabled"] and p["online"] and p.get("ack") == p["revision"]
         if not c["enabled"]:
             status = "DISABLED"
-        elif not p["online"] or p.get("ack") != p["revision"]:
+        elif not reporting:
             status = "UNKNOWN"
         shot = m.get("shot")
         if status == "ONLINE" and (not shot or images.get(k, (None,))[0] != shot):
@@ -383,7 +416,7 @@ def snapshot():
         c.update(
             status=status,
             shot=shot,
-            rate=m.get("rate", 0) if status not in ("DISABLED", "UNKNOWN") else 0,
+            rate=m.get("rate", 0) if reporting else 0,
             error=m.get("error", ""),
         )
         out.append(c)
@@ -482,6 +515,10 @@ async def bulk(b: Import):
 
 
 if __name__ == "__main__":
+    if sys.argv[1:] == ["local"]:
+        result = asyncio.run(addprobe(Probe(name="PROBE-01", site="Lab")))
+        print(result["token"])
+        sys.exit()
     if sys.argv[1:] == ["admin"]:
         import getpass
 
@@ -522,6 +559,7 @@ if __name__ == "__main__":
             ],
             check=True,
         )
+        (data / "cert.pem").chmod(0o644)
     uvicorn.run(
         app,
         host="0.0.0.0",

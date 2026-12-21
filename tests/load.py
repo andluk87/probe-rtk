@@ -13,7 +13,7 @@ cl = urllib.request.build_opener(
 def api(url, b=None, method=None):
     req = urllib.request.Request(
         "https://localhost:8080/" + url,
-        data=json.dumps(b).encode() if b else None,
+        data=json.dumps(b).encode() if b is not None else None,
         headers={"Content-Type": "application/json", "X-Monitor": "1"},
         method=method,
     )
@@ -31,7 +31,7 @@ def wall():
     )
 
 
-def run(count, seconds, name):
+def run(count, seconds, name, login):
     with wall() as ws:
         p = next(
             x
@@ -101,25 +101,32 @@ while time.monotonic()-start<int(sys.argv[2]):
             ],
             check=True,
         )
-        with wall() as ws:
-            start = time.monotonic()
-            known = set(ids)
-            while time.monotonic() - start < seconds:
-                cs = [c for c in json.loads(ws.recv())["channels"] if c["id"] in known]
-                print(
-                    round(time.monotonic() - start, 1),
-                    len(cs),
-                    sum(x["status"] == "ONLINE" for x in cs),
-                    round(sum(x["rate"] for x in cs), 2),
-                    round(
-                        max(
-                            (time.time() - x["shot"] for x in cs if x["shot"]),
-                            default=0,
+        start = time.monotonic()
+        known = set(ids)
+        while time.monotonic() - start < seconds:
+            # Browser sessions expire after 24 hours. Renew before expiration.
+            if time.monotonic() - start >= 72000:
+                api("login", login)
+            until = min(start + seconds, time.monotonic() + 72000)
+            with wall() as ws:
+                while time.monotonic() < until:
+                    cs = [
+                        c for c in json.loads(ws.recv())["channels"] if c["id"] in known
+                    ]
+                    print(
+                        round(time.monotonic() - start, 1),
+                        len(cs),
+                        sum(x["status"] == "ONLINE" for x in cs),
+                        round(sum(x["rate"] for x in cs), 2),
+                        round(
+                            max(
+                                (time.time() - x["shot"] for x in cs if x["shot"]),
+                                default=0,
+                            ),
+                            2,
                         ),
-                        2,
-                    ),
-                    flush=True,
-                )
+                        flush=True,
+                    )
     finally:
         for i in ids:
             api("api/channels/" + i, method="DELETE")
@@ -131,5 +138,6 @@ if __name__ == "__main__":
     a.add_argument("--seconds", type=int, default=45)
     a.add_argument("--probe", default="PROBE-01")
     args = a.parse_args()
-    api("login", dict(name="admin", password=getpass.getpass()))
-    run(args.count, args.seconds, args.probe)
+    login = dict(name="admin", password=getpass.getpass())
+    api("login", login)
+    run(args.count, args.seconds, args.probe, login)

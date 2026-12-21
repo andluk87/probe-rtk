@@ -2,6 +2,7 @@ name: iptv-site
 services:
   probe:
     image: iptv-monitor-probe:latest
+    pull_policy: build
     build: .
     restart: unless-stopped
     network_mode: host
