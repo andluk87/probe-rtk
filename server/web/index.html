@@ -624,6 +624,43 @@
           grid-template-columns: repeat(2, minmax(0, 1fr));
         }
       }
+
+      #guide {
+        max-width: 860px;
+        margin: auto;
+        line-height: 1.55;
+      }
+      #guide article {
+        padding: 18px;
+        margin: 14px 0;
+        border: 1px solid var(--line);
+        border-radius: 12px;
+        background: var(--bg);
+      }
+      #guide h2 {
+        margin: 4px 0 12px;
+        font-size: 19px;
+      }
+      #guide small,
+      #guide a,
+      #guide summary {
+        color: var(--a);
+      }
+      #guide summary {
+        cursor: pointer;
+        padding: 6px 0;
+      }
+      #guide pre {
+        overflow: auto;
+        background: #090e16;
+        padding: 14px;
+        border-radius: 8px;
+        margin: 10px 0 5px;
+      }
+      #guide button {
+        font-size: 13px;
+        padding: 5px 10px;
+      }
     </style>
   </head>
   <body>
@@ -661,6 +698,147 @@
         ><button id="logout">Выйти</button>
       </header>
       <main>
+        <section id="guide" hidden>
+          <h1>Запуск удалённого пробника</h1>
+          <p>
+            Debian 10 и новее · Docker без Compose · команды для Bash под root.
+            Для каждой площадки нужна отдельная машина той же архитектуры, что и
+            центр. Проверьте доступ по SSH с центра на площадку и HTTPS с
+            площадки на центр.
+          </p>
+          <article>
+            <small>Новый пробник</small>
+            <h2>1. Проверьте систему и интерфейс IPTV</h2>
+            <pre>
+cat /etc/os-release
+uname -m
+ip -br -4 addr
+docker version
+command -v curl gzip python3</pre
+            >
+            <p>
+              Запишите имя интерфейса приёма IPTV, например ens18. Если Docker
+              работает и утилиты установлены, переходите к шагу 2. Для
+              обновлений нужен Python 3.7 или новее.
+            </p>
+            <details>
+              <summary>Debian 11 и новее · чистая система</summary>
+              <pre>
+apt-get update &amp;&amp;
+apt-get install -y docker.io curl gzip ca-certificates python3 openssh-server &amp;&amp;
+systemctl enable --now docker ssh &amp;&amp;
+docker version</pre
+              >
+            </details>
+            <details>
+              <summary>Debian 10 Buster · архивные пакеты</summary>
+              <p>
+                Поддержка Debian 10 завершена. Для новой машины выберите
+                поддерживаемый выпуск. Если зеркала Buster возвращают 404,
+                установите недостающие утилиты из архива.
+              </p>
+              <pre>
+echo 'deb [check-valid-until=no] http://archive.debian.org/debian buster main' > /root/iptv-buster.list
+opts=(-o Dir::Etc::sourcelist=/root/iptv-buster.list -o Dir::Etc::sourceparts=-)
+apt-get "${opts[@]}" update &amp;&amp;
+apt-get "${opts[@]}" install -y curl gzip ca-certificates python3 openssh-server &amp;&amp;
+systemctl enable --now ssh</pre
+              >
+              <p>
+                Только если Docker отсутствует, выполните в том же терминале.
+                Архивный Docker может оказаться несовместим с образом. В этом
+                случае обновите ОС.
+              </p>
+              <pre>
+apt-get "${opts[@]}" install -y docker.io &amp;&amp;
+systemctl enable --now docker &amp;&amp;
+docker version</pre
+              >
+            </details>
+          </article>
+          <article>
+            <small>Центральный сервер · один раз</small>
+            <h2>2. Соберите образ</h2>
+            <pre>
+cd /opt/iptv-monitor &amp;&amp;
+git pull --ff-only origin main &amp;&amp;
+docker build -t iptv-monitor-probe:latest ./probe</pre
+            >
+          </article>
+          <article>
+            <small>WebGUI · для каждой площадки</small>
+            <h2>3. Получите токен</h2>
+            <p>
+              Войдите как администратор. Откройте
+              <a href="#/probes">Пробники</a> и нажмите «+ Пробник». Укажите
+              уникальное название, площадку и интерфейс из шага 1. Токен
+              показывается один раз. Сохраните его в менеджере паролей.
+              Копирование команд заменит содержимое буфера обмена. Вставьте
+              токен только по запросу установщика.
+            </p>
+          </article>
+          <article>
+            <small>Центральный сервер · для каждой площадки</small>
+            <h2>4. Запустите установку</h2>
+            <p>
+              В команду подставлен адрес открытого WebGUI. Проверьте, что он
+              доступен пробнику и указан в сертификате центра. Введите IP новой
+              машины, проверьте отпечаток SSH при первом подключении, затем
+              введите токен. Ввод токена скрыт.
+            </p>
+            <pre>cd /opt/iptv-monitor &amp;&amp;
+read -rp 'IP нового пробника: ' site &amp;&amp;
+bash tools/install-probe.sh "root@$site" '<span id="guideOrigin"></span>'</pre>
+            <p>
+              Дождитесь Connected. Установщик добавит площадку в список
+              массового обновления.
+            </p>
+          </article>
+          <article>
+            <small>Новый пробник</small>
+            <h2>5. Проверьте подключение</h2>
+            <pre>
+docker ps -a --filter name=iptv-monitor-probe
+docker logs --tail 30 iptv-monitor-probe</pre
+            >
+            <p>
+              В разделе <a href="#/probes">Пробники</a> проверьте статус ONLINE.
+              Назначьте пробнику <a href="#/channels">каналы</a> и нажмите
+              «Запросить кадр и данные» в карточке канала.
+            </p>
+            <details>
+              <summary>Если подключение или приём не работает</summary>
+              <p>
+                При ошибке TLS проверьте время, адрес и сертификат. При 401
+                проверьте токен именно этой площадки. Если пробник ONLINE, но
+                нет сигнала, проверьте интерфейс канала, VLAN и IGMP.
+              </p>
+            </details>
+          </article>
+          <article>
+            <small>Центральный сервер · обслуживание</small>
+            <h2>Обновление всех пробников</h2>
+            <p>Сначала проверьте список и объём изменений без установки.</p>
+            <pre>
+cd /opt/iptv-monitor &amp;&amp;
+cat state/probes.ssh &amp;&amp;
+./update-probes.sh --check</pre
+            >
+            <details>
+              <summary>Добавить ранее установленный пробник в список</summary>
+              <pre>
+cd /opt/iptv-monitor &amp;&amp;
+read -rp 'IP пробника: ' site &amp;&amp;
+python3 tools/update-probe.py --add "root@$site"</pre
+              >
+            </details>
+            <p>
+              Запустите обновление по очереди. Передаются только изменённые
+              модули Python. При смене зависимостей требуется пересборка образа.
+            </p>
+            <pre>/opt/iptv-monitor/update-probes.sh</pre>
+          </article>
+        </section>
         <section id="detail" hidden></section>
         <div id="overview">
           <div id="counts"></div>

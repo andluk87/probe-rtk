@@ -6,7 +6,13 @@ const esc = (x) =>
     .replaceAll(">", "&gt;")
     .replaceAll('"', "&quot;")
     .replaceAll("'", "&#39;");
-const pages = ["Мультивьюер", "Пробники", "Каналы", "Настройки"];
+const pages = [
+  "Мультивьюер",
+  "Пробники",
+  "Каналы",
+  "Настройки",
+  "Запуск пробника",
+];
 const controls = [
   "search",
   "probe",
@@ -224,6 +230,7 @@ async function init() {
   }
   admin = me.role === "Administrator";
   $("app").hidden = false;
+  render();
   connect();
 }
 function badge(status) {
@@ -235,7 +242,22 @@ function badge(status) {
     "</span>"
   );
 }
-const routes = ["wall", "probes", "channels", "settings"];
+const routes = ["wall", "probes", "channels", "settings", "probe-setup"];
+$("guideOrigin").textContent = location.origin;
+for (const block of $("guide").querySelectorAll("pre")) {
+  const button = document.createElement("button");
+  button.textContent = "Скопировать команды";
+  button.onclick = async () => {
+    try {
+      await navigator.clipboard.writeText(block.textContent);
+      notify("Команды скопированы");
+    } catch {
+      window.getSelection().selectAllChildren(block);
+      notify("Команды выделены. Скопируйте их вручную");
+    }
+  };
+  block.after(button);
+}
 const channelUrl = (channel) => "#/channels/" + channel.slug;
 function pollState(c) {
   const p = probes[c.probe];
@@ -480,8 +502,6 @@ function updateTimers(el, c, now) {
   remaining.title = stamp(c.next_poll);
 }
 function render() {
-  if (!state) return;
-  let { channels, settings, probes: sites } = state;
   const [route, ...parts] = location.hash.slice(2).split("/");
   const id = parts.join("/");
   page = Math.max(0, routes.indexOf(route));
@@ -501,6 +521,13 @@ function render() {
       )
       .join("");
   }
+  $("guide").hidden = route !== "probe-setup";
+  if (!$("guide").hidden) {
+    $("overview").hidden = $("detail").hidden = zoom.hidden = true;
+    return;
+  }
+  if (!state) return;
+  let { channels, settings, probes: sites } = state;
   const opened = page === 2 && !!id;
   const tabular = $("layout").value === "table";
   const showTable = page === 0 && tabular;
@@ -646,8 +673,9 @@ function render() {
             : "Добавьте первый пробник во вкладке «Пробники»") +
         "</div>";
   } else if (page === 1) {
-    if (admin)
-      $("actions").innerHTML = btn("probe", "+ Пробник", "", "primary");
+    $("actions").innerHTML =
+      (admin ? btn("probe", "+ Пробник", "", "primary") : "") +
+      '<a class="link" href="#/probe-setup">Инструкция по запуску</a>';
     html = table(
       [
         "Пробник / IP",
