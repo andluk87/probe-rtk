@@ -35,6 +35,7 @@ health = {}
 live = {}
 images = {}
 connections = {}
+pending = {}
 
 
 def uid():
@@ -122,7 +123,7 @@ class Settings(BaseModel):
     width: int = Field(320, ge=80, le=1280, multiple_of=2)
     height: int = Field(180, ge=46, le=720, multiple_of=2)
     quality: int = Field(75, ge=1, le=100)
-    interval: int = Field(10, ge=1, le=3600)
+    interval: int = Field(600, ge=1, le=3600)
     timeout: int = Field(3, ge=1, le=120)
     warning: int = Field(30, ge=2, le=7200)
 
@@ -132,8 +133,29 @@ def settings():
     return json.loads(row[0]) if row else Settings().model_dump()
 
 
+def migrate_schedule():
+    # Apply the new default to installed channels once, preserving subsequent edits.
+    if q("pragma user_version").fetchone()[0] >= 1:
+        return
+    with db:
+        cfg = settings()
+        cfg["interval"] = 600
+        q("insert or replace into settings values(1,?)", (json.dumps(cfg),))
+        for row in q("select id,body from channels").fetchall():
+            c = json.loads(row["body"])
+            if c.get("interval") is not None:
+                c["interval"] = None
+                q("update channels set body=? where id=?", (json.dumps(c), row["id"]))
+        q("update probes set revision=revision+1")
+        q("pragma user_version=1")
+
+
+migrate_schedule()
+
+
 def invalidate(ids):
     for i in ids:
+        pending.pop(i, None)
         live.pop(i, None)
         images.pop(i, None)
 
@@ -143,6 +165,7 @@ async def update(b: Settings):
     with db:
         q("insert or replace into settings values(1,?)", (b.model_dump_json(),))
         q("update probes set revision=revision+1")
+    pending.clear()
     invalidate(list(live))
     images.clear()
 
@@ -295,6 +318,23 @@ async def index():
     return FileResponse("web/index.html")
 
 
+@app.post("/api/channels/{i}/refresh", dependencies=[Depends(admin)])
+async def refresh_channel(i: str):
+    row = q("select probe,body from channels where id=?", (i,)).fetchone()
+    if not row:
+        raise HTTPException(404, "Канал удалён")
+    if not json.loads(row["body"])["enabled"]:
+        raise HTTPException(409, "Мониторинг отключён")
+    site = row["probe"]
+    h = health.get(site, {})
+    if site not in connections or time.time() - h.get("last", 0) >= 15:
+        raise HTTPException(409, "Пробник не подключён")
+    if not h.get("stats", {}).get("on_demand"):
+        raise HTTPException(409, "Обновите пробник до версии 1.2")
+    token = pending.setdefault(i, uid())
+    return {"request": token}
+
+
 @app.get("/api/frame/{i}")
 async def frame(i: str, a=Depends(auth)):
     if i not in images or live.get(i, {}).get("status") != "ONLINE":
@@ -357,6 +397,7 @@ async def agent(ws: WebSocket):
                 )
                 continue
             allowed = {x[0] for x in q("select id from channels where probe=?", (i,))}
+            h["active"] = b.get("active") if b.get("active") in allowed else None
             for m in b["metrics"]:
                 k = m["id"]
                 if k not in allowed:
@@ -375,14 +416,22 @@ async def agent(ws: WebSocket):
                     m["shot"], (int, float)
                 ):
                     raise ValueError()
+                if k in pending and m.get("completed") == pending[k]:
+                    del pending[k]
                 live[k] = dict(
+                    next_poll=m.get("next_poll"),
                     status=m["status"],
                     rate=m["rate"],
                     shot=m.get("shot"),
                     time=m.get("time"),
                     error=str(m.get("error", ""))[:300],
                 )
-            await ws.send_json({"ok": True})
+            await ws.send_json(
+                {
+                    "ok": True,
+                    "requests": {k: v for k, v in pending.items() if k in allowed},
+                }
+            )
     except (WebSocketDisconnect, TimeoutError, ValueError, KeyError, RuntimeError):
         pass
     finally:
@@ -415,6 +464,10 @@ def snapshot():
             status = "WARNING"
         c.update(
             status=status,
+            measured=m.get("time"),
+            next_poll=m.get("next_poll") if reporting else None,
+            queued=k in pending,
+            active=reporting and p.get("active") == k,
             shot=shot,
             rate=m.get("rate", 0) if reporting else 0,
             error=m.get("error", ""),

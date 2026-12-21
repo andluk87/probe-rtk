@@ -44,10 +44,17 @@ def main(password):
                 x["status"] == s for x in selected(r)
             )
 
+        def refresh():
+            for i in ids:
+                assert api("api/channels/" + i + "/refresh", {})["request"]
+
+        refresh()
         wait(allstatus("OFFLINE"))
         subprocess.run(["tests/signal.sh", "32"], check=True)
+        refresh()
         initial = selected(wait(allstatus("ONLINE")))
         assert all(x["rate"] > 0 for x in initial)
+        refresh()
         wait(
             lambda r: allstatus("ONLINE")(r)
             and min(x["shot"] for x in selected(r)) > max(x["shot"] for x in initial)
@@ -63,6 +70,8 @@ def main(password):
             )
         finally:
             compose("probe", "start")
+        wait(lambda r: any(x["online"] and x["id"] == p["id"] for x in r["probes"]))
+        refresh()
         wait(allstatus("OFFLINE"))
         print("Probe timeout, reconnect and NO SIGNAL OK", flush=True)
         viewer = dict(
@@ -73,7 +82,7 @@ def main(password):
             api("login", viewer)
             assert api("api/me")["role"] == "Viewer"
             try:
-                api("api/channels", [])
+                api("api/channels/" + ids[0] + "/refresh", {})
             except urllib.error.HTTPError as e:
                 assert e.code == 403
             else:

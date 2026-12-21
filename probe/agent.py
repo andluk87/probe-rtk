@@ -17,6 +17,7 @@ class Channel:
         self.key = (c["ip"], c["port"], c["iface"] or cfg["iface"], c["source"])
         self.interval = c["interval"] or self.s["interval"]
         self.due = 0
+        self.completed = None
         self.jpeg = self.shot = self.measured = None
         self.rate = 0
         self.status = "UNKNOWN"
@@ -30,10 +31,11 @@ class Channel:
             shot=self.shot,
             time=self.measured,
             error=self.error,
+            completed=self.completed,
+            next_poll=time.time() + max(0, self.due - time.monotonic()),
         )
 
     async def poll(self):
-        self.due = time.monotonic() + self.interval
         duration = min(2.5, max(1.0, self.interval * 0.65))
         rate, buf = await sample(
             self.key, self.c["protocol"], self.s["timeout"], duration
@@ -64,6 +66,16 @@ class Monitor:
         self.cfg = {}
         self.channels = {}
         self.worker = None
+        self.wake = asyncio.Event()
+        self.pending = {}
+        self.active = None
+
+    def request(self, requests):
+        for i, token in requests.items():
+            c = self.channels.get(i)
+            if c and token != c.completed and self.pending.get(i) != token:
+                self.pending[i] = token
+                self.wake.set()
 
     async def apply(self, cfg):
         desired = {x["id"]: x for x in cfg["channels"] if x["enabled"]}
@@ -83,6 +95,13 @@ class Monitor:
         for i, c in desired.items():
             if i not in self.channels or self.channels[i].c != c:
                 self.channels[i] = Channel(c, cfg)
+        # Spread the cycle over enabled inputs. Keep the existing results while waiting.
+        now = time.monotonic()
+        for index, i in enumerate(desired):
+            c = self.channels[i]
+            c.due = now + c.interval * index / len(desired)
+        self.pending.clear()
+        self.active = None
         tmp = cache.with_suffix(".tmp")
         tmp.write_text(json.dumps(cfg))
         tmp.replace(cache)
@@ -90,15 +109,27 @@ class Monitor:
         self.worker = asyncio.create_task(self.run())
 
     async def run(self):
+        last_manual = False
         while self.channels:
             now = time.monotonic()
-            for i, c in self.channels.items():
-                if c.due <= now:
-                    break
+            first = min(self.channels, key=lambda k: self.channels[k].due)
+            # Favor requests, but don't starve the schedule under repeated clicks.
+            if self.pending and (not last_manual or self.channels[first].due > now):
+                i = next(iter(self.pending))
+            elif self.channels[first].due <= now:
+                i = first
             else:
-                await asyncio.sleep(min(x.due for x in self.channels.values()) - now)
+                self.wake.clear()
+                try:
+                    await asyncio.wait_for(
+                        self.wake.wait(), self.channels[first].due - now
+                    )
+                except TimeoutError:
+                    pass
                 continue
-            # Rotate after each attempt, including timeouts and socket errors.
+            c = self.channels[i]
+            last_manual = i in self.pending
+            self.active = i
             try:
                 await c.poll()
             except Exception as exc:
@@ -108,7 +139,13 @@ class Monitor:
                 c.measured = time.time()
                 c.shot = c.jpeg = None
                 print("Poll failed", i, c.error, flush=True)
-            self.channels[i] = self.channels.pop(i)
+            self.active = None
+            if i in self.pending:
+                c.completed = self.pending.pop(i)
+            # An extra capture between slots must not shift the regular schedule.
+            end = time.monotonic()
+            if c.due <= end:
+                c.due += (int((end - c.due) / c.interval) + 1) * c.interval
             await asyncio.sleep(0)
 
     async def sync(self, ws):
@@ -126,13 +163,17 @@ class Monitor:
                     size += len(m["jpeg"])
                 metrics.append(m)
             b = dict(
-                metrics=metrics, rev=self.cfg.get("rev", 0), probe=self.cfg.get("id")
+                active=self.active,
+                metrics=metrics,
+                rev=self.cfg.get("rev", 0),
+                probe=self.cfg.get("id"),
             )
             if t - heartbeat >= 5 or not heartbeat:
                 b["heartbeat"] = stats()
                 heartbeat = t
             await ws.send(json.dumps(b))
             r = json.loads(await asyncio.wait_for(ws.recv(), 10))
+            self.request(r.get("requests", {}))
             if "rev" in r:
                 await self.apply(r)
                 sent.clear()
@@ -160,7 +201,8 @@ def stats():
     return dict(
         cpu=round(busy, 1),
         ram=round(100 * (1 - mem["MemAvailable"] / mem["MemTotal"]), 1),
-        version="1.1-sequential",
+        version="1.2-scheduled",
+        on_demand=True,
         interfaces=[x[1] for x in socket.if_nameindex()],
     )
 

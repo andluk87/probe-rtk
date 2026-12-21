@@ -220,12 +220,113 @@ function badge(status) {
     "</span>"
   );
 }
+const routes = ["wall", "probes", "channels", "settings"];
+const channelUrl = (id) => "#/channels/" + id;
+const stamp = (t) => (t ? new Date(t * 1000).toLocaleString("ru-RU") : "—");
+function detail(id) {
+  const box = $("detail");
+  const c = state.channels.find((x) => x.id === id);
+  if (!c) {
+    delete box.dataset.id;
+    box.innerHTML =
+      '<a class="link" href="#/channels">Все каналы</a><p>Канал не найден</p>';
+    return;
+  }
+  const p = probes[c.probe];
+  document.title = c.name + " · IPTV Monitor";
+  if (box.dataset.id !== id) {
+    box.dataset.id = id;
+    box.innerHTML =
+      '<a href="#/channels">Каналы</a> / <small id="crumb"></small><h1 id="channelName"></h1><div class="split"><div><figure id="preview"></figure><div class="row"><button id="refresh" class="primary" data-action="refresh" data-id="' +
+      id +
+      '">Запросить кадр и данные</button><button data-action="copy-link">Копировать ссылку</button><span id="feedback" aria-live="polite"></span></div></div><dl id="facts"></dl></div>';
+  }
+  $("channelName").textContent = c.name;
+  $("crumb").textContent = p.site + " · " + p.name;
+  const preview = $("preview");
+  const key = JSON.stringify([c.status, c.shot]);
+  if (preview.dataset.key !== key) {
+    preview.className = c.status;
+    preview.dataset.key = key;
+    preview.innerHTML =
+      (c.status === "ONLINE"
+        ? '<img alt="Последний кадр" src="/api/frame/' +
+          id +
+          "?v=" +
+          encodeURIComponent(c.shot) +
+          '">'
+        : c.status === "OFFLINE"
+          ? "NO SIGNAL"
+          : esc(c.status)) +
+      "<time>" +
+      stamp(c.shot) +
+      "</time>";
+  }
+  const can = p.online && c.enabled && p.stats?.on_demand;
+  $("refresh").hidden = !admin;
+  $("refresh").disabled = !can || c.queued || c.active;
+  $("feedback").textContent = !p.online
+    ? "Пробник отключён"
+    : !c.enabled
+      ? "Мониторинг отключён"
+      : !p.stats?.on_demand
+        ? "Нужно обновить пробник"
+        : c.active
+          ? "Получаем данные…"
+          : c.queued
+            ? "В очереди"
+            : c.error || "";
+  const facts = [
+    ["Статус", badge(c.status)],
+    [
+      "Битрейт",
+      c.measured && p.online ? Number(c.rate).toFixed(2) + " Мбит/с" : "—",
+    ],
+    ["Последний опрос", stamp(c.measured)],
+    ["Кадр", stamp(c.shot)],
+    ["Следующий опрос", stamp(c.next_poll)],
+    ["Интервал", (c.interval || state.settings.interval) + " с"],
+    ["Площадка", esc(p.site)],
+    ["Пробник", esc(p.name)],
+    ["Адрес", esc(c.protocol + "://" + c.ip + ":" + c.port)],
+    ["Источник", esc(c.source || "Любой")],
+    ["Интерфейс", esc(c.iface || p.iface || "Авто")],
+    ["Service ID", c.service || "Авто"],
+  ];
+  $("facts").innerHTML = facts
+    .map(([k, v]) => "<dt>" + k + "</dt><dd>" + v + "</dd>")
+    .join("");
+}
 function render() {
   if (!state) return;
   let { channels, settings, probes: sites } = state;
-  $("nav").innerHTML = pages
-    .map((t, i) => btn("page", t, i, i === page ? "active" : ""))
-    .join("");
+  const [route, id] = location.hash.slice(2).split("/");
+  page = Math.max(0, routes.indexOf(route));
+  document.title = pages[page] + " · IPTV Monitor";
+  if ($("nav").dataset.page !== String(page)) {
+    $("nav").dataset.page = page;
+    $("nav").innerHTML = pages
+      .map(
+        (t, i) =>
+          '<a href="#/' +
+          routes[i] +
+          '" class="' +
+          (page === i ? "active" : "") +
+          '">' +
+          t +
+          "</a>",
+      )
+      .join("");
+  }
+  const opened = page === 2 && !!id;
+  $("overview").hidden = opened;
+  $("detail").hidden = !opened;
+  if (opened) {
+    $("tiles").replaceChildren();
+    return detail(id);
+  }
+  $("detail").replaceChildren();
+  delete $("detail").dataset.id;
   $("filters").hidden = page === 1 || page === 3;
   $("counts").hidden = page !== 0;
   $("cols").hidden = $("full").hidden = page !== 0;
@@ -295,7 +396,11 @@ function render() {
         el.className = c.status;
         el.title = c.status + " " + c.error;
         el.innerHTML =
-          "<figure>" +
+          '<a class="open-channel" href="' +
+          channelUrl(c.id) +
+          '" aria-label="' +
+          esc(c.name) +
+          '"></a><figure>' +
           (c.status === "ONLINE"
             ? '<img loading="lazy" alt="Кадр" src="/api/frame/' +
               c.id +
@@ -392,7 +497,7 @@ function render() {
         "",
       ],
       rows.map((c) => [
-        esc(c.name),
+        '<a href="' + channelUrl(c.id) + '">' + esc(c.name) + "</a>",
         esc(probes[c.probe].name),
         c.protocol + "://" + c.ip + ":" + c.port,
         esc(c.source || "—") + " / " + esc(c.iface || "—"),
@@ -445,7 +550,8 @@ function modal(title, body, submit) {
       let result = await submit(Object.fromEntries(new FormData(f)));
       $("dialog").close();
       if (result?.token) token(result.token);
-      else if (result?.imported) notify("Добавлено каналов — " + result.imported);
+      else if (result?.imported)
+        notify("Добавлено каналов — " + result.imported);
       else notify("Сохранено");
     } catch (err) {
       $("err").textContent = err.message;
@@ -465,12 +571,23 @@ document.addEventListener("click", async (e) => {
   let { action: a, id: i } = e.target.dataset;
   if (!a) return;
   if (a === "close") return $("dialog").close();
-  if (a === "page") {
-    page = Number(i);
-    return render();
+  if (a === "copy-link") {
+    await navigator.clipboard.writeText(location.href);
+    return notify("Ссылка скопирована");
+  }
+  if (a === "refresh" && admin) {
+    e.target.disabled = true;
+    try {
+      await api("/api/channels/" + i + "/refresh", {});
+      notify("Запрошены кадр и данные канала");
+    } catch (error) {
+      e.target.disabled = false;
+      notify(error.message);
+    }
+    return;
   }
   if (a === "list") {
-    page = 2;
+    location.hash = "/channels";
     for (let k of ["search", "site", "status"]) $(k).value = "";
     $("issues").checked = false;
     $("probe").value = i;
@@ -599,4 +716,9 @@ document.addEventListener("click", async (e) => {
       },
     );
 });
+window.addEventListener("hashchange", () => {
+  if ($("dialog").open) $("dialog").close();
+  render();
+});
+if (!location.hash) history.replaceState(null, "", "#/wall");
 init();
