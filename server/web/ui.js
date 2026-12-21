@@ -377,7 +377,7 @@ function render() {
     $("actions").innerHTML =
       (admin
         ? btn("channel", "+ Канал", "", "primary") +
-          btn("import", "Импорт M3U / CSV")
+          btn("import", "Импорт XSPF / M3U / CSV")
         : "") + '<a class="link" href="/api/export">↓ CSV</a>';
     html = table(
       [
@@ -445,6 +445,7 @@ function modal(title, body, submit) {
       let result = await submit(Object.fromEntries(new FormData(f)));
       $("dialog").close();
       if (result?.token) token(result.token);
+      else if (result?.imported) notify("Добавлено каналов — " + result.imported);
       else notify("Сохранено");
     } catch (err) {
       $("err").textContent = err.message;
@@ -587,13 +588,14 @@ document.addEventListener("click", async (e) => {
         [["", "Из CSV"], ...choices],
         $("probe").value,
       ) +
-        '<label>Файл<input type="file" id="file" accept=".m3u,.m3u8,.csv,.txt"></label><label class="wide">Или вставьте M3U, список URL либо CSV<textarea name="text" rows="8" placeholder="name,protocol,ip,port"></textarea></label>',
+        '<label>Файл<input type="file" id="file" accept=".xspf,.m3u,.m3u8,.csv,.txt"></label><label class="wide">Или вставьте XSPF, M3U, список URL либо CSV<textarea name="text" rows="8" placeholder="name,protocol,ip,port"></textarea></label>',
       async (b) => {
         let f = $("file").files[0];
-        return api("/api/import", {
+        const ids = await api("/api/import", {
           probe: b.probe,
           text: f ? await f.text() : b.text,
         });
+        return { imported: ids.length };
       },
     );
 });

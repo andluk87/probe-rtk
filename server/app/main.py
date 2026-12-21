@@ -469,6 +469,47 @@ class Import(BaseModel):
     text: str = Field(max_length=4000000)
 
 
+def xspf_tracks(text):
+    import xml.etree.ElementTree as ET
+
+    # No DTDs or entity declarations are needed for a playlist.
+    if "<!DOCTYPE" in text or "\x00" in text:
+        raise HTTPException(422, "Недопустимый XML или DTD в плейлисте")
+    try:
+        root = ET.fromstring(text)
+    except ET.ParseError as exc:
+        raise HTTPException(422, f"Ошибка XML в строке {exc.position[0]}") from exc
+    if root.tag not in ("playlist", "{http://xspf.org/ns/0/}playlist"):
+        raise HTTPException(422, "Ожидается плейлист XSPF")
+    tracks = root.findall("./{*}trackList/{*}track")
+    if not tracks:
+        raise HTTPException(422, "В XSPF нет каналов")
+    for track in tracks:
+        title = track.findtext("{*}title", "").strip()
+        locations = (
+            node.text.strip() for node in track.findall("{*}location") if node.text
+        )
+        location = next(
+            (url for url in locations if url.lower().startswith(("udp://", "rtp://"))),
+            None,
+        )
+        if not location:
+            raise ValueError()
+        yield title, location
+
+
+def m3u_tracks(text):
+    name = ""
+    for line in text.splitlines():
+        line = line.strip()
+        if line.startswith("#EXTINF"):
+            name = line.partition(",")[2].strip()
+        if not line or line.startswith("#"):
+            continue
+        yield name, line
+        name = ""
+
+
 @app.post("/api/import", dependencies=[Depends(admin)])
 async def bulk(b: Import):
     import csv, io
@@ -477,14 +518,11 @@ async def bulk(b: Import):
     text = b.text.lstrip("\ufeff").strip()
     entries = []
     try:
-        if text.startswith(("#", "udp://", "rtp://")):
-            name = ""
-            for line in text.splitlines():
-                line = line.strip()
-                if line.startswith("#EXTINF"):
-                    name = line.partition(",")[2].strip()
-                if not line or line.startswith("#"):
-                    continue
+        if text.startswith(("<", "#", "udp://", "rtp://")):
+            if not b.probe:
+                raise HTTPException(422, "Выберите пробник для импорта плейлиста")
+            tracks = xspf_tracks(text) if text.startswith("<") else m3u_tracks(text)
+            for name, line in tracks:
                 u = urlsplit(line)
                 entries.append(
                     Channel(
@@ -496,7 +534,6 @@ async def bulk(b: Import):
                         source=u.username or None,
                     )
                 )
-                name = ""
         else:
             delimiter = ";" if ";" in text.splitlines()[0] else ","
             for row in csv.DictReader(io.StringIO(text), delimiter=delimiter):
