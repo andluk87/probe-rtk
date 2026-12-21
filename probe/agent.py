@@ -1,187 +1,231 @@
-import os, time, socket, struct, ipaddress, sqlite3, threading, ssl, json, shutil, urllib.request, fcntl
+import asyncio, time, os, ssl, json, base64, socket
 from pathlib import Path
-from .analyzer import Analyzer
+from websockets.asyncio.client import connect
+from websockets.exceptions import WebSocketException
+from receiver import Receiver, payload
+from screenshot import decode
 
-D = Path(os.getenv("DATA", "data"))
+D = Path("data")
+D.mkdir(exist_ok=True)
+cache = D / "config.json"
+decoders = asyncio.Semaphore(max(1, int(os.getenv("DECODERS", "4"))))
+captures = asyncio.Semaphore(80)
 
 
-def database():
-    db = sqlite3.connect(D / "queue", timeout=10)
-    db.execute("pragma journal_mode=WAL")
-    return db
+class Channel:
+    def __init__(self, c, s, receiver, phase):
+        self.c = c
+        self.s = s
+        self.receiver = receiver
+        self.count = 0
+        self.tick = self.start = time.monotonic()
+        self.last = 0
+        self.arrival = 0
+        self.buf = None
+        self.rate = 0
+        self.shot = None
+        self.jpeg = None
+        self.updated = 0
+        self.error = ""
+        self.interval = c["interval"] or s["interval"]
+        self.task = asyncio.create_task(self.capture(phase))
 
+    def ingest(self, b, t):
+        self.count += len(b)
+        if t - self.last >= self.s["timeout"]:
+            self.arrival = t
+            self.shot = self.jpeg = None
+        self.last = t
+        if self.buf is not None and len(self.buf) < 6 * 1024 * 1024:
+            self.buf.extend(payload(b, self.c["protocol"]))
 
-def listen(c):
-    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    ip = c["ip"]
-    iface = c.get("interface")
-    if ipaddress.IPv4Address(ip).is_multicast:
-        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        s.bind((ip, c["port"]))
-        addr = (
-            fcntl.ioctl(s, 0x8915, struct.pack("256s", iface.encode()[:15]))[20:24]
-            if iface
-            else bytes(4)
-        )
-        group = socket.inet_aton(ip) + addr
-        if c.get("source"):
-            s.setsockopt(socket.IPPROTO_IP, 39, group + socket.inet_aton(c["source"]))
+    def measure(self, t):
+        self.rate = round(self.count * 8 / (t - self.tick) / 1e6, 2)
+        self.count = 0
+        self.tick = t
+        if t - self.last >= self.s["timeout"]:
+            self.shot = self.jpeg = None
+
+    def report(self, t):
+        if not self.last and t - self.start < self.s["timeout"]:
+            status = "UNKNOWN"
+        elif t - self.last >= self.s["timeout"]:
+            status = "OFFLINE"
+        elif self.shot and t - self.updated <= self.s["warning"]:
+            status = "ONLINE"
+        elif t - self.arrival < self.s["warning"]:
+            status = "UNKNOWN"
         else:
-            s.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, group)
-    else:
-        s.bind((ip, c["port"]))
-    s.settimeout(0.2)
-    return s
+            status = "WARNING"
+        return dict(
+            id=self.c["id"],
+            status=status,
+            rate=self.rate if status != "OFFLINE" else 0,
+            shot=self.shot,
+            time=time.time(),
+            error=self.receiver.error or self.error,
+        )
+
+    async def capture(self, phase):
+        await asyncio.sleep(phase)
+        while True:
+            start = time.monotonic()
+            try:
+                async with captures:
+                    self.buf = bytearray()
+                    await asyncio.sleep(min(2.5, max(0.85, self.interval * 0.65)))
+                    buf, self.buf = self.buf, None
+                    sampled_at = time.monotonic()
+                    if buf:
+                        async with decoders:
+                            jpeg = await decode(buf, self.c["service"], self.s)
+                        if (
+                            jpeg
+                            and time.monotonic() - self.last < self.s["timeout"]
+                            and self.arrival <= sampled_at
+                        ):
+                            self.shot = time.time()
+                            self.updated = time.monotonic()
+                            self.jpeg = jpeg
+                            self.error = ""
+                        else:
+                            self.error = "FFmpeg: no video frame"
+            except (OSError, TimeoutError) as e:
+                self.error = str(e) or "FFmpeg timeout"
+            await asyncio.sleep(max(0.1, start + self.interval - time.monotonic()))
 
 
-def pcap(b, src, c):
-    now = time.time()
-    udp = struct.pack("!HHHH", src[1], c["port"], len(b) + 8, 0)
-    ip = struct.pack(
-        "!BBHHHBBH4s4s",
-        69,
-        0,
-        28 + len(b),
-        0,
-        0,
-        64,
-        17,
-        0,
-        socket.inet_aton(src[0]),
-        socket.inet_aton(c["ip"]),
+class Monitor:
+    def __init__(self):
+        self.cfg = {}
+        self.channels = {}
+        self.receivers = {}
+
+    async def apply(self, cfg):
+        reset = any(
+            cfg.get(k) != self.cfg.get(k)
+            for k in ("id", "restart", "settings", "iface")
+        )
+        desired = {x["id"]: x for x in cfg["channels"] if x["enabled"]}
+        pending = []
+        for i, c in list(self.channels.items()):
+            if reset or desired.get(i) != c.c:
+                c.receiver.channels.remove(c)
+                c.task.cancel()
+                pending.append(c.task)
+                del self.channels[i]
+        for key, r in list(self.receivers.items()):
+            if not r.channels:
+                r.task.cancel()
+                pending.append(r.task)
+                del self.receivers[key]
+        await asyncio.gather(*pending, return_exceptions=True)
+        for n, (i, c) in enumerate(desired.items()):
+            if i in self.channels:
+                continue
+            key = (c["ip"], c["port"], c["iface"] or cfg["iface"], c["source"])
+            if key not in self.receivers:
+                self.receivers[key] = Receiver(key)
+            r = self.receivers[key]
+            phase = n / len(desired) * (c["interval"] or cfg["settings"]["interval"])
+            channel = Channel(c, cfg["settings"], r, phase)
+            self.channels[i] = channel
+            r.channels.append(channel)
+        tmp = cache.with_suffix(".tmp")
+        tmp.write_text(json.dumps(cfg))
+        tmp.replace(cache)
+        self.cfg = cfg
+        await asyncio.sleep(0)
+
+    async def meter(self):
+        while True:
+            await asyncio.sleep(1)
+            now = time.monotonic()
+            for c in self.channels.values():
+                c.measure(now)
+
+    async def sync(self, ws):
+        sent = {}
+        heartbeat = 0
+        while True:
+            t = time.monotonic()
+            metrics = []
+            size = 0
+            for i, c in self.channels.items():
+                m = c.report(t)
+                if c.jpeg and c.shot != sent.get(i) and size < 12 * 1024**2:
+                    m["jpeg"] = base64.b64encode(c.jpeg).decode()
+                    sent[i] = c.shot
+                    size += len(m["jpeg"])
+                metrics.append(m)
+            b = dict(
+                metrics=metrics, rev=self.cfg.get("rev", 0), probe=self.cfg.get("id")
+            )
+            if t - heartbeat >= 5 or not heartbeat:
+                b["heartbeat"] = stats()
+                heartbeat = t
+            await ws.send(json.dumps(b))
+            r = json.loads(await asyncio.wait_for(ws.recv(), 10))
+            if "rev" in r:
+                await self.apply(r)
+                sent.clear()
+                continue
+            await asyncio.sleep(max(0.01, 1 + t - time.monotonic()))
+
+
+def cpu():
+    a = list(map(int, Path("/proc/stat").read_text().splitlines()[0].split()[1:9]))
+    return sum(a), a[3] + a[4]
+
+
+previous = cpu()
+
+
+def stats():
+    global previous
+    current = cpu()
+    busy = 100 * (1 - (current[1] - previous[1]) / max(1, current[0] - previous[0]))
+    previous = current
+    mem = {
+        x.split(":")[0]: int(x.split()[1])
+        for x in Path("/proc/meminfo").read_text().splitlines()
+    }
+    return dict(
+        cpu=round(busy, 1),
+        ram=round(100 * (1 - mem["MemAvailable"] / mem["MemTotal"]), 1),
+        version="1.0",
+        interfaces=[x[1] for x in socket.if_nameindex()],
     )
-    x = sum(struct.unpack("!10H", ip))
-    while x > 65535:
-        x = (x & 65535) + (x >> 16)
-    frame = ip[:10] + struct.pack("!H", 65535 - x) + ip[12:] + udp + b
-    return (
-        struct.pack("<IIII", int(now), int(now % 1 * 1e6), len(frame), len(frame))
-        + frame
-    )
 
 
-def watch(c, stop):
-    db = database()
-    a = Analyzer(c)
-    s = None
-    active = {}
-    while not stop.is_set():
+async def main():
+    monitor = Monitor()
+    if cache.exists():
+        await monitor.apply(json.loads(cache.read_text()))
+    meter = asyncio.create_task(monitor.meter())
+    url = os.environ["SERVER_URL"].rstrip("/")
+    if not url.startswith("https://"):
+        raise ValueError("HTTPS required")
+    while True:
         try:
-            if not s:
-                s = listen(c)
-            b, src = s.recvfrom(65535)
-            if not c.get("source") or c["source"] == src[0]:
-                ts = a.packet(b, src[0], time.monotonic())
-                for j, (end, f, fmt) in active.items():
-                    if f.tell() < 30 * 1024**2:
-                        f.write(ts if fmt == "ts" else pcap(b, src, c))
-        except socket.timeout:
-            pass
-        except OSError as e:
-            a.info["socket_error"] = str(e)
-            s = None
-            stop.wait(1)
-        t = time.monotonic()
-        if t - a.tick >= 1:
-            with db:
-                db.execute(
-                    "insert into pending(body) values(?)", (json.dumps(a.report(t)),)
-                )
-            for j in list(active):
-                end, f, fmt = active[j]
-                if t >= end:
-                    f.close()
-                    (D / (j + ".part")).replace(D / (j + ".ready"))
-                    del active[j]
-            for job in jobs:
-                j = job["id"]
-                if (
-                    job["stream"] == c["id"]
-                    and j not in active
-                    and not (D / (j + ".ready")).exists()
-                ):
-                    f = (D / (j + ".part")).open("wb")
-                    if job["format"] == "pcap":
-                        f.write(
-                            struct.pack("<IHHIIII", 0xA1B2C3D4, 2, 4, 0, 0, 65535, 101)
-                        )
-                    active[j] = (t + job["seconds"], f, job["format"])
-    if s:
-        s.close()
-    for _, f, _ in active.values():
-        f.close()
-    db.close()
-
-
-workers = {}
-jobs = []
-
-
-def apply(config):
-    for i, (old, stop, th) in list(workers.items()):
-        if old not in config or not th.is_alive():
-            stop.set()
-            th.join()
-            del workers[i]
-    for c in config:
-        if c["id"] not in workers:
-            stop = threading.Event()
-            th = threading.Thread(target=watch, args=(c, stop), daemon=True)
-            th.start()
-            workers[c["id"]] = (c, stop, th)
-
-
-def post(path, body):
-    with urllib.request.urlopen(
-        os.getenv("CENTRAL", "https://localhost:8444") + path,
-        data=body,
-        context=ctx,
-        timeout=8,
-    ) as response:
-        return json.load(response)
+            ctx = ssl.create_default_context()
+            if (D / "cert.pem").exists():
+                ctx.load_verify_locations(str(D / "cert.pem"))
+            token = Path(os.environ["PROBE_TOKEN_FILE"]).read_text().strip()
+            async with connect(
+                "wss://" + url[8:] + "/agent",
+                ssl=ctx,
+                additional_headers={"Authorization": "Bearer " + token},
+                proxy=None,
+                max_size=16 * 1024**2,
+                compression=None,
+            ) as ws:
+                print("Connected", flush=True)
+                await monitor.sync(ws)
+        except (OSError, WebSocketException, TimeoutError) as e:
+            print(type(e).__name__, str(e)[:160], flush=True)
+            await asyncio.sleep(3)
 
 
 if __name__ == "__main__":
-    ctx = ssl.create_default_context(cafile=str(D / "root.pem"))
-    ctx.load_cert_chain(D / "cert.pem", D / "key.pem")
-    db = database()
-    db.executescript(
-        "create table if not exists pending(id integer primary key,body);create table if not exists settings(body);"
-    )
-    row = db.execute("select body from settings").fetchone()
-    cfg = json.loads(row[0]) if row else []
-    apply(cfg)
-    while True:
-        try:
-            batch = db.execute("select * from pending order by id limit 500").fetchall()
-            data = dict(
-                rev=max((x["rev"] for x in cfg), default=0),
-                health=dict(
-                    interfaces=[n for _, n in socket.if_nameindex()],
-                    load=os.getloadavg(),
-                    free=shutil.disk_usage(D).free,
-                    queue=db.execute("select count(*) from pending").fetchone()[0],
-                ),
-                metrics=[json.loads(b) for _, b in batch],
-            )
-            r = post("/sync", json.dumps(data).encode())
-            with db:
-                if batch:
-                    db.execute("delete from pending where id<=?", (batch[-1][0],))
-                if cfg != r["config"]:
-                    db.execute("delete from settings")
-                    db.execute(
-                        "insert into settings values(?)", (json.dumps(r["config"]),)
-                    )
-            cfg = r["config"]
-            jobs = r["jobs"]
-            apply(cfg)
-            for file in D.glob("*.ready"):
-                if any(x["id"] == file.stem for x in jobs):
-                    post("/upload/" + file.stem, file.read_bytes())
-                file.unlink()
-            if len(batch) == 500:
-                continue
-        except (OSError, ValueError) as e:
-            print(e)
-        time.sleep(1)
+    asyncio.run(main())

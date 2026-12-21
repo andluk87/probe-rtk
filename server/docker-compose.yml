@@ -1,0 +1,13 @@
+name: iptv-center
+services:
+  server:
+    image: iptv-monitor-server:latest
+    build: .
+    user: "${APP_USER:-0:0}"
+    restart: unless-stopped
+    ports: ["${PORT:-8080}:8080"]
+    volumes: ["./data:/app/data"]
+    environment:
+      TZ: UTC
+      SERVER_HOST: ${SERVER_HOST:-localhost}
+    security_opt: ["no-new-privileges:true"]

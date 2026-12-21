@@ -1,0 +1,533 @@
+import asyncio, base64, hashlib, hmac, ipaddress, json, os, re, secrets, sqlite3, subprocess, sys, time
+from pathlib import Path
+from typing import Literal
+from fastapi import (
+    FastAPI,
+    HTTPException,
+    Request,
+    WebSocket,
+    WebSocketDisconnect,
+    Response,
+    Depends,
+)
+from fastapi.responses import FileResponse
+from pydantic import BaseModel, Field, IPvAnyAddress
+import uvicorn
+
+os.umask(0o077)
+data = Path("data")
+data.mkdir(exist_ok=True)
+db = sqlite3.connect(data / "monitor.db")
+db.row_factory = sqlite3.Row
+q = db.execute
+db.executescript("""
+pragma journal_mode=WAL;
+create table if not exists users(name text primary key,salt,hash,role,prefs default '{}');
+create table if not exists probes(id text primary key,name,site,iface,token unique,revision integer,restart integer);
+create table if not exists channels(id text primary key,probe,body);
+create index if not exists by_probe on channels(probe);
+create table if not exists settings(id integer primary key,body);
+""")
+app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
+sessions = {}
+health = {}
+live = {}
+images = {}
+connections = {}
+
+
+def uid():
+    return secrets.token_hex(12)
+
+
+def digest(s):
+    return hashlib.sha256(s.encode()).hexdigest()
+
+
+def password(p, salt):
+    return hashlib.scrypt(p.encode(), salt=salt, n=16384, r=8, p=1)
+
+
+def user(name, p, role):
+    salt = os.urandom(16)
+    with db:
+        q(
+            "insert or replace into users(name,salt,hash,role) values(?,?,?,?)",
+            (name, salt, password(p, salt), role),
+        )
+    for key in list(sessions):
+        if sessions[key][0] == name:
+            del sessions[key]
+
+
+def identity(obj):
+    name, role, expiry = sessions.get(obj.cookies.get("session"), ("", "", 0))
+    if time.time() > expiry:
+        raise HTTPException(401)
+    return name, role
+
+
+async def auth(r: Request):
+    return identity(r)
+
+
+async def admin(r: Request):
+    if identity(r)[1] != "Administrator":
+        raise HTTPException(403)
+    if r.headers.get("x-monitor") != "1":
+        raise HTTPException(403)
+
+
+class Login(BaseModel):
+    name: str = Field(min_length=1, max_length=64)
+    password: str = Field(min_length=1, max_length=256)
+
+
+@app.post("/login")
+async def login(b: Login, r: Response):
+    row = q("select * from users where name=?", (b.name,)).fetchone()
+    if not row or not hmac.compare_digest(
+        row["hash"], await asyncio.to_thread(password, b.password, row["salt"])
+    ):
+        raise HTTPException(401)
+    now = time.time()
+    for key in list(sessions):
+        if sessions[key][2] < now:
+            del sessions[key]
+    if len(sessions) >= 2048:
+        raise HTTPException(429)
+    key = secrets.token_urlsafe(32)
+    sessions[key] = (b.name, row["role"], now + 86400)
+    r.set_cookie(
+        "session", key, httponly=True, secure=True, samesite="strict", max_age=86400
+    )
+    return {"role": row["role"]}
+
+
+@app.post("/logout")
+async def logout(r: Request, res: Response):
+    sessions.pop(r.cookies.get("session"), None)
+    res.delete_cookie("session")
+
+
+@app.post("/api/viewer", dependencies=[Depends(admin)])
+async def viewer(b: Login):
+    if len(b.password) < 12 or b.name.casefold() == "admin":
+        raise HTTPException(400)
+    user(b.name, b.password, "Viewer")
+
+
+class Settings(BaseModel):
+    width: int = Field(320, ge=80, le=1280, multiple_of=2)
+    height: int = Field(180, ge=46, le=720, multiple_of=2)
+    quality: int = Field(75, ge=1, le=100)
+    interval: int = Field(10, ge=1, le=3600)
+    timeout: int = Field(3, ge=1, le=120)
+    warning: int = Field(30, ge=2, le=7200)
+
+
+def settings():
+    row = q("select body from settings").fetchone()
+    return json.loads(row[0]) if row else Settings().model_dump()
+
+
+def invalidate(ids):
+    for i in ids:
+        live.pop(i, None)
+        images.pop(i, None)
+
+
+@app.put("/api/settings", dependencies=[Depends(admin)])
+async def update(b: Settings):
+    with db:
+        q("insert or replace into settings values(1,?)", (b.model_dump_json(),))
+        q("update probes set revision=revision+1")
+    invalidate(list(live))
+    images.clear()
+
+
+@app.put("/api/prefs")
+async def prefs(b: dict, r: Request):
+    name, _ = identity(r)
+    if r.headers.get("x-monitor") != "1" or len(json.dumps(b)) > 4096:
+        raise HTTPException(400)
+    with db:
+        q("update users set prefs=? where name=?", (json.dumps(b), name))
+
+
+@app.get("/api/me")
+async def me(a=Depends(auth)):
+    return dict(
+        name=a[0],
+        role=a[1],
+        prefs=json.loads(
+            q("select prefs from users where name=?", (a[0],)).fetchone()[0]
+        ),
+    )
+
+
+class Probe(BaseModel):
+    name: str = Field(min_length=1, max_length=100)
+    site: str = Field(min_length=1, max_length=100)
+    iface: str = Field("", max_length=15)
+
+
+def getprobe(i):
+    row = q("select * from probes where id=?", (i,)).fetchone()
+    if not row:
+        raise HTTPException(404)
+    return row
+
+
+def channels(i=None):
+    return [
+        json.loads(r[0])
+        for r in (
+            q("select body from channels where probe=?", (i,))
+            if i
+            else q("select body from channels")
+        )
+    ]
+
+
+@app.post("/api/probes", dependencies=[Depends(admin)])
+async def addprobe(b: Probe):
+    token = secrets.token_urlsafe(32)
+    i = uid()
+    with db:
+        q(
+            "insert into probes values(?,?,?,?,?,1,0)",
+            (i, b.name, b.site, b.iface, digest(token)),
+        )
+    return dict(id=i, token=token)
+
+
+@app.put("/api/probes/{i}", dependencies=[Depends(admin)])
+async def editprobe(i: str, b: Probe):
+    getprobe(i)
+    with db:
+        q(
+            "update probes set name=?,site=?,iface=?,revision=revision+1 where id=?",
+            (b.name, b.site, b.iface, i),
+        )
+
+
+@app.post("/api/probes/{i}/{action}", dependencies=[Depends(admin)])
+async def action(i: str, action: Literal["restart", "rotate", "revoke", "delete"]):
+    getprobe(i)
+    token = secrets.token_urlsafe(32) if action == "rotate" else None
+    invalidate([x["id"] for x in channels(i)])
+    with db:
+        if action == "restart":
+            q(
+                "update probes set revision=revision+1,restart=restart+1 where id=?",
+                (i,),
+            )
+        elif action == "delete":
+            q("delete from channels where probe=?", (i,))
+            q("delete from probes where id=?", (i,))
+        else:
+            q(
+                "update probes set token=? where id=?",
+                (digest(token) if token else None, i),
+            )
+    if action != "restart":
+        health.pop(i, None)
+        if i in connections:
+            await connections.pop(i).close(4001)
+    return dict(token=token)
+
+
+class Channel(BaseModel):
+    id: str = ""
+    name: str = Field(min_length=1, max_length=150)
+    probe: str
+    protocol: Literal["udp", "rtp"]
+    ip: ipaddress.IPv4Address
+    port: int = Field(ge=1, le=65535)
+    source: ipaddress.IPv4Address | None = None
+    iface: str = Field("", max_length=15)
+    service: int | None = Field(None, ge=1, le=65535)
+    interval: int | None = Field(None, ge=1, le=3600)
+    enabled: bool = True
+
+
+@app.post("/api/channels", dependencies=[Depends(admin)])
+async def save(items: list[Channel]):
+    changed = set()
+    ids = []
+    with db:
+        for c in items:
+            getprobe(c.probe)
+            changed.add(c.probe)
+            if c.id:
+                old = q("select probe from channels where id=?", (c.id,)).fetchone()
+                if not old:
+                    raise HTTPException(404)
+                changed.add(old[0])
+            else:
+                c.id = uid()
+            ids.append(c.id)
+            q(
+                "insert or replace into channels values(?,?,?)",
+                (c.id, c.probe, c.model_dump_json()),
+            )
+        for i in changed:
+            q("update probes set revision=revision+1 where id=?", (i,))
+    invalidate(ids)
+    return ids
+
+
+@app.delete("/api/channels/{i}", dependencies=[Depends(admin)])
+async def remove(i: str):
+    with db:
+        q(
+            "update probes set revision=revision+1 where id=(select probe from channels where id=?)",
+            (i,),
+        )
+        q("delete from channels where id=?", (i,))
+    invalidate([i])
+
+
+@app.get("/")
+async def index():
+    return FileResponse("web/index.html")
+
+
+@app.get("/api/frame/{i}")
+async def frame(i: str, a=Depends(auth)):
+    if i not in images:
+        raise HTTPException(404)
+    return Response(
+        images[i][1],
+        media_type="image/jpeg",
+        headers={"Cache-Control": "private, no-store"},
+    )
+
+
+@app.websocket("/agent")
+async def agent(ws: WebSocket):
+    token = digest(ws.headers.get("authorization", "").removeprefix("Bearer "))
+    row = q("select id from probes where token=?", (token,)).fetchone()
+    if not row:
+        return await ws.close()
+    i = row[0]
+    await ws.accept()
+    if i in connections:
+        await connections[i].close(4002)
+    connections[i] = ws
+    try:
+        while True:
+            b = await asyncio.wait_for(ws.receive_json(), 12)
+            if connections.get(i) != ws:
+                break
+            p = getprobe(i)
+            if p["token"] != token:
+                break
+            h = health.setdefault(i, {})
+            if "heartbeat" in b:
+                h.update(last=time.time(), ip=ws.client.host, stats=b["heartbeat"])
+            h["ack"] = b.get("rev", 0)
+            if b.get("probe") != i or h["ack"] != p["revision"]:
+                await ws.send_json(
+                    dict(
+                        rev=p["revision"],
+                        id=i,
+                        restart=p["restart"],
+                        iface=p["iface"],
+                        settings=settings(),
+                        channels=channels(i),
+                    )
+                )
+                continue
+            allowed = {x[0] for x in q("select id from channels where probe=?", (i,))}
+            for m in b["metrics"]:
+                k = m["id"]
+                if k not in allowed:
+                    continue
+                if "jpeg" in m:
+                    raw = base64.b64decode(m.pop("jpeg"), validate=True)
+                    if raw.startswith(b"\xff\xd8") and len(raw) <= 1500000:
+                        images[k] = (m["shot"], raw)
+                live[k] = m
+            await ws.send_json({"ok": True})
+    except (WebSocketDisconnect, TimeoutError, ValueError, KeyError, RuntimeError):
+        pass
+    finally:
+        if connections.get(i) == ws:
+            connections.pop(i)
+
+
+def snapshot():
+    now = time.time()
+    probes = {}
+    for row in q(
+        "select id,name,site,iface,revision,token is null revoked from probes"
+    ):
+        i = row["id"]
+        h = health.get(i, {})
+        probes[i] = dict(**row, **h, online=now - h.get("last", 0) < 15)
+    out = []
+    for c in channels():
+        p = probes[c["probe"]]
+        k = c["id"]
+        m = live.get(k, {})
+        status = m.get("status", "UNKNOWN")
+        if not c["enabled"]:
+            status = "DISABLED"
+        elif not p["online"] or p.get("ack") != p["revision"]:
+            status = "UNKNOWN"
+        shot = m.get("shot")
+        if status == "ONLINE" and (not shot or images.get(k, (None,))[0] != shot):
+            status = "WARNING"
+        c.update(
+            status=status,
+            shot=shot,
+            rate=m.get("rate", 0) if status not in ("DISABLED", "UNKNOWN") else 0,
+            error=m.get("error", ""),
+        )
+        out.append(c)
+    return dict(probes=list(probes.values()), channels=out, settings=settings())
+
+
+@app.websocket("/wall")
+async def wall(ws: WebSocket):
+    if ws.headers.get("origin") != "https://" + ws.headers.get("host"):
+        return await ws.close()
+    await ws.accept()
+    try:
+        while True:
+            identity(ws)
+            await ws.send_json(snapshot())
+            await asyncio.sleep(1)
+    except HTTPException:
+        await ws.close(4003)
+    except (WebSocketDisconnect, RuntimeError, OSError):
+        pass
+
+
+@app.get("/ui.js")
+async def javascript():
+    return FileResponse("web/ui.js", media_type="text/javascript")
+
+
+@app.get("/api/export")
+async def export(a=Depends(auth)):
+    import csv, io
+
+    stream = io.StringIO()
+    fields = list(Channel.model_fields)[1:]
+    writer = csv.DictWriter(stream, fieldnames=fields, extrasaction="ignore")
+    writer.writeheader()
+    for c in channels():
+        for k in ("name", "iface"):
+            if c[k].startswith(("=", "+", "-", "@", "\t", "\r", "\n")):
+                c[k] = "'" + c[k]
+        writer.writerow(c)
+    return Response(
+        "\ufeff" + stream.getvalue(),
+        media_type="text/csv",
+        headers={"Content-Disposition": "attachment; filename=channels.csv"},
+    )
+
+
+class Import(BaseModel):
+    probe: str
+    text: str = Field(max_length=4000000)
+
+
+@app.post("/api/import", dependencies=[Depends(admin)])
+async def bulk(b: Import):
+    import csv, io
+    from urllib.parse import urlsplit
+
+    text = b.text.lstrip("\ufeff").strip()
+    entries = []
+    try:
+        if text.startswith(("#", "udp://", "rtp://")):
+            name = ""
+            for line in text.splitlines():
+                line = line.strip()
+                if line.startswith("#EXTINF"):
+                    name = line.partition(",")[2].strip()
+                if not line or line.startswith("#"):
+                    continue
+                u = urlsplit(line)
+                entries.append(
+                    Channel(
+                        name=name or line,
+                        probe=b.probe,
+                        ip=u.hostname,
+                        port=u.port,
+                        protocol=u.scheme,
+                        source=u.username or None,
+                    )
+                )
+                name = ""
+        else:
+            delimiter = ";" if ";" in text.splitlines()[0] else ","
+            for row in csv.DictReader(io.StringIO(text), delimiter=delimiter):
+                values = {k.strip().lower(): v.strip() for k, v in row.items() if v}
+                values.pop("id", None)
+                if b.probe:
+                    values["probe"] = b.probe
+                entries.append(Channel(**values))
+        if not entries:
+            raise ValueError()
+    except (AttributeError, IndexError, ValueError, TypeError, csv.Error):
+        raise HTTPException(
+            422, "Проверьте запись №" + str(len(entries) + 1) + " и выбор пробника"
+        )
+    return await save(entries)
+
+
+if __name__ == "__main__":
+    if sys.argv[1:] == ["admin"]:
+        import getpass
+
+        p = (
+            getpass.getpass("New admin password (12+): ")
+            if sys.stdin.isatty()
+            else sys.stdin.readline().strip()
+        )
+        if not 12 <= len(p) <= 256:
+            sys.exit("12–256 characters")
+        user("admin", p, "Administrator")
+        sys.exit()
+    if not (data / "cert.pem").exists():
+        host = os.environ.get("SERVER_HOST", "localhost")
+        if not re.fullmatch("[a-zA-Z0-9.-]+", host):
+            sys.exit("Invalid SERVER_HOST")
+        alt = ("IP:" if re.fullmatch("[0-9.]+", host) else "DNS:") + host
+        subprocess.run(
+            [
+                "openssl",
+                "req",
+                "-x509",
+                "-nodes",
+                "-newkey",
+                "ec",
+                "-pkeyopt",
+                "ec_paramgen_curve:P-256",
+                "-days",
+                "365",
+                "-subj",
+                "/CN=" + host,
+                "-addext",
+                "subjectAltName=DNS:localhost,IP:127.0.0.1," + alt,
+                "-out",
+                "data/cert.pem",
+                "-keyout",
+                "data/key.pem",
+            ],
+            check=True,
+        )
+    uvicorn.run(
+        app,
+        host="0.0.0.0",
+        port=8080,
+        ssl_keyfile="data/key.pem",
+        ssl_certfile="data/cert.pem",
+        ws_max_size=32 * 1024**2,
+        access_log=False,
+    )

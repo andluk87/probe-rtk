@@ -1,0 +1,15 @@
+name: iptv-site
+services:
+  probe:
+    image: iptv-monitor-probe:latest
+    build: .
+    restart: unless-stopped
+    network_mode: host
+    volumes: ["./data:/app/data"]
+    environment:
+      SERVER_URL: ${SERVER_URL:-https://localhost:8080}
+      DECODERS: ${DECODERS:-4}
+      PROBE_TOKEN_FILE: /app/data/token.txt
+    security_opt: ["no-new-privileges:true"]
+    user: "${APP_USER:-0:0}"
+    cap_drop: [ALL]

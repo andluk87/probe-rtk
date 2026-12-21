@@ -1,4 +1,8 @@
 state/
-__pycache__/
 .env
+data/
 *.pem
+*.key
+*token.txt
+__pycache__/
+*.whl
