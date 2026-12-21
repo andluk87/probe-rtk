@@ -61,6 +61,8 @@ docker compose exec server python -m app.main admin
 
 ### Удалённая площадка
 
+[Пошаговая установка нескольких пробников на Debian 10 и новее без Compose](docs/probe-debian.md)
+
 Клонируйте тот же репозиторий. Для самоподписанного сертификата заранее передайте **только публичный** server/data/cert.pem по доверенному каналу, например в /tmp/monitor-cert.pem. Для публичного CA пропустите команду install сертификата. Подставьте имя из сертификата в SERVER_URL. Токен вводится в Bash скрыто.
 
 ```bash
@@ -68,7 +70,7 @@ cd probe-rtk/probe
 umask 077
 mkdir -p data
 install -m 600 /tmp/monitor-cert.pem data/cert.pem
-printf 'SERVER_URL=https://monitor.example.com:8080\nDECODERS=4\n' > .env
+printf 'SERVER_URL=https://monitor.example.com:8080\n' > .env
 read -rsp 'Probe token: ' TOKEN && printf '%s\n' "$TOKEN" > data/token.txt
 unset TOKEN
 docker compose up -d
