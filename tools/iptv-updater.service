@@ -1,0 +1,18 @@
+[Unit]
+Description=IPTV Monitor probe updates
+After=network-online.target docker.service
+
+[Service]
+WorkingDirectory=/opt/iptv-monitor
+ExecStart=/usr/bin/python3 -u tools/web-updater.py
+Restart=always
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/opt/iptv-monitor/server/data /opt/iptv-monitor/.git
+ProtectHome=read-only
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

@@ -32,6 +32,8 @@ create trigger if not exists remove_channel_link after delete on channels
 begin
     delete from channel_links where channel=old.id;
 end;
+create table if not exists updater(id integer primary key,beat real,targets text);
+create table if not exists deployments(probe text primary key,target text unique,phase text,message text,updated real,batch text);
 create table if not exists settings(id integer primary key,body);
 """)
 app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
@@ -264,6 +266,66 @@ def backfill_links():
 backfill_links()
 
 
+def update_state():
+    row = q("select * from updater where id=1").fetchone()
+    return dict(
+        ready=bool(row and time.time() - row["beat"] < 15),
+        targets=json.loads(row["targets"]) if row else [],
+        jobs={r["probe"]: dict(r) for r in q("select * from deployments")},
+    )
+
+
+class Binding(BaseModel):
+    target: str = Field(max_length=512)
+
+
+@app.put("/api/updates/{i}", dependencies=[Depends(admin)])
+async def bind_update(i: str, b: Binding):
+    getprobe(i)
+    state = update_state()
+    if state["jobs"].get(i, {}).get("phase") in ("queued", "running"):
+        raise HTTPException(409, "Дождитесь завершения обновления")
+    if b.target and b.target not in state["targets"]:
+        raise HTTPException(400, "Адрес отсутствует в списке SSH")
+    if b.target and any(
+        r["target"] == b.target and k != i for k, r in state["jobs"].items()
+    ):
+        raise HTTPException(409, "Этот адрес уже назначен другому пробнику")
+    with db:
+        q("delete from deployments where probe=?", (i,))
+        if b.target:
+            q("insert into deployments values(?,?,'idle','Готов',0,'')", (i, b.target))
+
+
+@app.post("/api/updates/{i}", dependencies=[Depends(admin)])
+async def enqueue_update(i: str):
+    if i != "all":
+        getprobe(i)
+    state = update_state()
+    if not state["ready"]:
+        raise HTTPException(503, "Служба обновлений недоступна")
+    batch = uid()
+    count = 0
+    with db:
+        for r in q("select id from probes where token is not null").fetchall():
+            key = r["id"]
+            job = state["jobs"].get(key)
+            if (
+                i not in ("all", key)
+                or not job
+                or job["target"] not in state["targets"]
+                or job["phase"] in ("queued", "running")
+            ):
+                continue
+            count += q(
+                "update deployments set phase='queued',message='В очереди',updated=?,batch=? where probe=? and phase not in ('running','queued')",
+                (time.time(), batch, key),
+            ).rowcount
+    if not count:
+        raise HTTPException(409, "Нет доступных пробников с привязкой SSH")
+    return {"count": count}
+
+
 @app.post("/api/probes", dependencies=[Depends(admin)])
 async def addprobe(b: Probe):
     token = secrets.token_urlsafe(32)
@@ -299,6 +361,7 @@ async def action(i: str, action: Literal["restart", "rotate", "revoke", "delete"
             )
         elif action == "delete":
             q("delete from channels where probe=?", (i,))
+            q("delete from deployments where probe=?", (i,))
             q("delete from probes where id=?", (i,))
         else:
             q(
@@ -539,8 +602,11 @@ async def wall(ws: WebSocket):
     await ws.accept()
     try:
         while True:
-            identity(ws)
-            await ws.send_json(snapshot())
+            _, role = identity(ws)
+            payload = snapshot()
+            if role == "Administrator":
+                payload["updates"] = update_state()
+            await ws.send_json(payload)
             await asyncio.sleep(1)
     except HTTPException:
         await ws.close(4003)

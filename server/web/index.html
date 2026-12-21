@@ -816,6 +816,53 @@ docker logs --tail 30 iptv-monitor-probe</pre
             </details>
           </article>
           <article>
+            <small>Центральный сервер · WebGUI</small>
+            <h2>Обновление из раздела «Пробники»</h2>
+            <p>
+              Один раз на центре под root запустите службу. Нужны systemd,
+              Python 3.7+, Git и SSH. Служба использует список state/probes.ssh
+              и ключи SSH пользователя root. Проверьте доступ к GitHub без ввода
+              пароля.
+            </p>
+            <pre>
+cd /opt/iptv-monitor &amp;&amp;
+install -m 644 tools/iptv-updater.service /etc/systemd/system/ &amp;&amp;
+systemctl daemon-reload &amp;&amp;
+systemctl enable --now iptv-updater &amp;&amp;
+systemctl status iptv-updater --no-pager</pre
+            >
+            <details>
+              <summary>Настроить вход по ключу на площадку</summary>
+              <p>
+                Для стандартной установки с пользователем root проверьте
+                отпечаток SSH при первом входе. Команда ssh-copy-id разрешит
+                вход по ключу с центра. Если у вас настроен другой пользователь,
+                укажите его вместо root.
+              </p>
+              <pre>
+cd /opt/iptv-monitor &amp;&amp;
+read -rp 'IP пробника: ' site &amp;&amp;
+ssh-copy-id "root@$site" &amp;&amp;
+ssh -o BatchMode=yes "root@$site" 'docker version &amp;&amp; python3 --version' &amp;&amp;
+python3 tools/update-probe.py --add "root@$site"</pre
+              >
+            </details>
+            <p>
+              Войдите как администратор. Откройте
+              <a href="#/probes">Пробники</a>, нажмите «Настроить SSH» и
+              выберите адрес и контейнер каждой площадки. Затем нажмите
+              «Обновить» в строке или «Обновить все». В скобках указано число
+              доступных для обновления площадок.
+            </p>
+            <p>
+              Служба получает версию из GitHub main и обрабатывает очередь по
+              одному пробнику. В столбце «Обновление» видны результат, время и
+              версия. Если файлы совпадают, перезапуска не будет. При ошибке
+              проверьте журнал.
+            </p>
+            <pre>journalctl -u iptv-updater -n 50 --no-pager</pre>
+          </article>
+          <article>
             <small>Центральный сервер · обслуживание</small>
             <h2>Обновление всех пробников</h2>
             <p>Сначала проверьте список и объём изменений без установки.</p>

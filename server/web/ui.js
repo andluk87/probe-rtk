@@ -673,8 +673,46 @@ function render() {
             : "Добавьте первый пробник во вкладке «Пробники»") +
         "</div>";
   } else if (page === 1) {
+    const { ready, targets = [], jobs = {} } = state.updates || {};
+    const busy = (job) => ["queued", "running"].includes(job?.phase);
+    const eligible = (p) =>
+      !p.revoked && targets.includes(jobs[p.id]?.target) && !busy(jobs[p.id]);
+    const total = sites.filter(eligible).length;
+    function deployment(p) {
+      const job = jobs[p.id];
+      const missing = !targets.includes(job?.target);
+      const status = p.revoked
+        ? "Токен отозван"
+        : missing
+          ? "Нет привязки SSH"
+          : job.message;
+      const color =
+        job?.phase === "error" ? "#ff8585" : busy(job) ? "var(--a)" : "inherit";
+      return (
+        '<span style="color:' +
+        color +
+        '">' +
+        esc(status) +
+        "</span>" +
+        (job?.updated
+          ? "<br><small>" +
+            esc(new Date(job.updated * 1000).toLocaleString("ru-RU")) +
+            "</small>"
+          : "") +
+        (job ? "<br><small>" + esc(job.target) + "</small>" : "") +
+        (busy(job) ? "" : "<br>" + btn("bind-update", "Настроить SSH", p.id)) +
+        (ready && eligible(p) ? btn("deploy", "Обновить", p.id) : "")
+      );
+    }
     $("actions").innerHTML =
-      (admin ? btn("probe", "+ Пробник", "", "primary") : "") +
+      (admin
+        ? btn("probe", "+ Пробник", "", "primary") +
+          (!ready
+            ? '<a href="#/probe-setup">Служба обновлений недоступна</a>'
+            : total
+              ? btn("deploy", "Обновить все (" + total + ")", "all")
+              : "<small>Нет свободных пробников с привязкой SSH</small>")
+        : "") +
       '<a class="link" href="#/probe-setup">Инструкция по запуску</a>';
     html = table(
       [
@@ -686,6 +724,7 @@ function render() {
         "CPU / RAM",
         "Связь",
         "Версия / конфиг",
+        ...(admin ? ["Обновление"] : []),
         "",
       ],
       sites.map((p) => {
@@ -705,6 +744,7 @@ function render() {
           esc(s.cpu ?? "—") + "% / " + esc(s.ram ?? "—") + "%",
           clock(p.last),
           esc(s.version) + " · " + esc(p.ack ?? 0) + "/" + p.revision,
+          ...(admin ? [deployment(p)] : []),
           admin
             ? btn("probe", "Правка", p.id) +
               btn("restart", "Перезапуск", p.id) +
@@ -835,6 +875,42 @@ document.addEventListener("click", async (e) => {
   let p = probes[i] || {},
     c = state.channels.find((x) => x.id === i) || {},
     choices = state.probes.map((x) => [x.id, x.name + " · " + x.site]);
+  if (a === "deploy") {
+    const label =
+      i === "all" ? "все доступные пробники с привязкой SSH" : p.name;
+    if (
+      !confirm(
+        "Обновить " +
+          label +
+          " из GitHub main? При изменениях пробник перезапустится.",
+      )
+    )
+      return;
+    try {
+      const result = await api("/api/updates/" + i, {});
+      notify("Добавлено в очередь — " + result.count);
+    } catch (error) {
+      notify(error.message);
+    }
+    return;
+  }
+  if (a === "bind-update") {
+    const { targets = [], jobs = {} } = state.updates || {};
+    const available = targets.filter(
+      (t) => !Object.entries(jobs).some(([k, j]) => k !== i && j.target === t),
+    );
+    return modal(
+      "SSH · " + esc(p.name),
+      '<p class="wide">Выберите адрес и контейнер из state/probes.ssh на центральном сервере. Требуется вход по ключу.</p>' +
+        select(
+          "target",
+          "Площадка",
+          [["", "Без привязки"], ...available.map((t) => [t, t])],
+          jobs[i]?.target || "",
+        ),
+      (b) => api("/api/updates/" + i, b, "PUT"),
+    );
+  }
   if (a === "probe")
     modal(
       "Пробник",

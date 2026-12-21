@@ -5,6 +5,7 @@ import argparse
 import base64
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import shlex
@@ -104,6 +105,11 @@ def transfer(host, container, files, check, rollback):
         [
             "ssh",
             "-T",
+            *(
+                ["-oBatchMode=yes", "-oStrictHostKeyChecking=yes"]
+                if os.getenv("IPTV_EXPECTED_TOKEN_HASH")
+                else []
+            ),
             "-oConnectTimeout=10",
             "-oServerAliveInterval=15",
             "-oServerAliveCountMax=3",
@@ -114,6 +120,8 @@ def transfer(host, container, files, check, rollback):
         stdout=subprocess.PIPE,
     ) as ssh:
         request = dict(container=container, rollback=rollback, check=check)
+        if os.getenv("IPTV_EXPECTED_TOKEN_HASH"):
+            request["expected"] = os.environ["IPTV_EXPECTED_TOKEN_HASH"]
         request["hashes"] = {k: hashlib.sha256(v).hexdigest() for k, v in files.items()}
         ssh.stdin.write(json.dumps(request).encode() + b"\n")
         ssh.stdin.flush()

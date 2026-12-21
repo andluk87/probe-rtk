@@ -71,6 +71,16 @@ def main():
     if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*", name):
         raise SystemExit("Неверное имя контейнера")
     container = docker("inspect", "--type", "container", "-f", "{{.Id}}", name)
+    if req.get("expected"):
+        actual = docker(
+            "exec",
+            container,
+            "python",
+            "-c",
+            "import hashlib,os,pathlib;print(hashlib.sha256(pathlib.Path(os.environ['PROBE_TOKEN_FILE']).read_bytes().strip()).hexdigest())",
+        )
+        if actual != req["expected"]:
+            raise SystemExit("Токен пробника не совпадает")
     root = Path.home() / ".iptv-monitor-updates" / container
     root.mkdir(parents=True, exist_ok=True)
     lock = (root / "lock").open("a")
