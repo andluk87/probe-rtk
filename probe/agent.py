@@ -19,6 +19,7 @@ class Channel:
         self.due = 0
         self.completed = None
         self.jpeg = self.shot = self.measured = None
+        self.status_time = self.rate_time = None
         self.rate = 0
         self.status = "UNKNOWN"
         self.error = ""
@@ -30,24 +31,40 @@ class Channel:
             rate=self.rate,
             shot=self.shot,
             time=self.measured,
+            status_time=self.status_time,
+            rate_time=self.rate_time,
             error=self.error,
             completed=self.completed,
             next_poll=time.time() + max(0, self.due - time.monotonic()),
         )
 
-    async def poll(self):
+    async def poll(self, mode="all"):
         duration = min(2.5, max(1.0, self.interval * 0.65))
         rate, buf = await sample(
-            self.key, self.c["protocol"], self.s["timeout"], duration
+            self.key, self.c["protocol"], self.s["timeout"], duration, mode
         )
         measured = time.time()
         jpeg = None
-        if buf:
+        if buf and mode in ("frame", "all"):
             jpeg = await decode(buf, self.c["service"], self.s)
-        # Commit a complete result. Waiting in the queue is not signal loss.
         self.measured = measured
-        self.rate = rate
         self.error = ""
+        if mode in ("status", "all"):
+            self.status_time = measured
+        if mode in ("rate", "all"):
+            self.rate_time = measured
+            self.rate = rate
+        if mode == "status":
+            self.status = "ONLINE" if buf is not None else "OFFLINE"
+            return
+        if mode == "rate":
+            return
+        if mode == "frame":
+            if jpeg:
+                self.jpeg, self.shot = jpeg, measured
+            else:
+                self.error = "Нет сигнала" if buf is None else "FFmpeg: no video frame"
+            return
         if buf is None:
             self.status = "OFFLINE"
         elif jpeg:
@@ -128,23 +145,33 @@ class Monitor:
                     pass
                 continue
             c = self.channels[i]
-            last_manual = i in self.pending
+            token = self.pending.get(i)
+            last_manual = token is not None
+            mode = token.partition(":")[0] if token and ":" in token else "all"
+            scheduled = c.due <= now
+            if scheduled:
+                mode = "all"
             self.active = i
             try:
-                await c.poll()
+                await c.poll(mode)
             except Exception as exc:
                 c.error = str(exc) or type(exc).__name__
-                c.status = "WARNING"
-                c.rate = 0
                 c.measured = time.time()
-                c.shot = c.jpeg = None
+                if mode in ("all", "status"):
+                    c.status = "WARNING"
+                    c.status_time = c.measured
+                if mode in ("all", "rate"):
+                    c.rate = 0
+                    c.rate_time = c.measured
+                if mode == "all":
+                    c.shot = c.jpeg = None
                 print("Poll failed", i, c.error, flush=True)
             self.active = None
-            if i in self.pending:
+            if token and self.pending.get(i) == token:
                 c.completed = self.pending.pop(i)
             # An extra capture between slots must not shift the regular schedule.
             end = time.monotonic()
-            if c.due <= end:
+            if scheduled and c.due <= end:
                 c.due += (int((end - c.due) / c.interval) + 1) * c.interval
             await asyncio.sleep(0)
 
@@ -201,7 +228,8 @@ def stats():
     return dict(
         cpu=round(busy, 1),
         ram=round(100 * (1 - mem["MemAvailable"] / mem["MemTotal"]), 1),
-        version="1.2-scheduled",
+        version="1.3-daily",
+        selective=True,
         on_demand=True,
         interfaces=[x[1] for x in socket.if_nameindex()],
     )

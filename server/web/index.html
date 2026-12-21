@@ -886,6 +886,19 @@ python3 tools/update-probe.py --add "root@$site"</pre
             <pre>/opt/iptv-monitor/update-probes.sh</pre>
           </article>
         </section>
+        <div id="manualPoll" class="row" hidden style="margin-bottom: 12px">
+          <label for="pollMode">Обновить вручную</label>
+          <select id="pollMode">
+            <option value="all">Всё вместе</option>
+            <option value="status">Статус</option>
+            <option value="rate">Битрейт</option>
+            <option value="frame">Кадр</option>
+          </select>
+          <button data-action="refresh" data-id="all" id="pollAll">
+            Обновить все каналы
+          </button>
+          <small id="queueCount"></small>
+        </div>
         <section id="detail" hidden></section>
         <div id="overview">
           <div id="counts"></div>

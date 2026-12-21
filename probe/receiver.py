@@ -49,7 +49,7 @@ def listen(ip, port, iface, source):
         raise
 
 
-async def sample(key, protocol, timeout, duration):
+async def sample(key, protocol, timeout, duration, mode="all"):
     """Wait for a source, then measure one bounded sample before leaving the group."""
     loop = asyncio.get_running_loop()
     with listen(*key) as sock:
@@ -67,12 +67,14 @@ async def sample(key, protocol, timeout, duration):
                     if not b or (key[3] and src[0] != key[3]):
                         await asyncio.sleep(0)
                         continue
+                    if mode == "status":
+                        return 0, b""
                     if start is None:
                         start = now
                         deadline = start + duration
                         timer.reschedule(deadline)
                     count += len(b)
-                    if len(buf) < 6 * 1024**2:
+                    if mode != "rate" and len(buf) < 6 * 1024**2:
                         buf.extend(payload(b, protocol))
                     # A busy socket can stay readable without yielding.
                     await asyncio.sleep(0)

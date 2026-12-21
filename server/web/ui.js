@@ -259,11 +259,15 @@ for (const block of $("guide").querySelectorAll("pre")) {
   block.after(button);
 }
 const channelUrl = (channel) => "#/channels/" + channel.slug;
+$("pollMode").onchange = () => render();
+const pollLabel = () => $("pollMode").selectedOptions[0].textContent;
 function pollState(c) {
   const p = probes[c.probe];
   if (!c.enabled) return "Мониторинг отключён";
   if (!p.online) return "Пробник отключён";
   if (!p.stats?.on_demand) return "Нужно обновить пробник";
+  if ($("pollMode").value !== "all" && !p.stats?.selective)
+    return "Обновите пробник до версии 1.3";
   if (c.active) return "Идёт опрос";
   if (c.queued) return "В очереди";
   return "";
@@ -298,7 +302,7 @@ function detail(path) {
     preview.className = c.status;
     preview.dataset.key = key;
     preview.innerHTML =
-      (c.status === "ONLINE"
+      (c.shot
         ? '<img alt="Последний кадр" src="/api/frame/' +
           id +
           "?v=" +
@@ -312,6 +316,10 @@ function detail(path) {
       "</time>";
   }
   const reason = pollState(c);
+  $("refresh").textContent =
+    $("pollMode").value === "all"
+      ? "Запросить кадр и данные"
+      : "Обновить " + pollLabel().toLowerCase();
   $("refresh").hidden = !admin;
   $("refresh").disabled = !!reason;
   $("feedback").textContent = reason || c.error || "";
@@ -319,8 +327,10 @@ function detail(path) {
     ["Статус", badge(c.status)],
     [
       "Битрейт",
-      c.measured && p.online ? Number(c.rate).toFixed(2) + " Мбит/с" : "—",
+      c.rate_time && p.online ? Number(c.rate).toFixed(2) + " Мбит/с" : "—",
     ],
+    ["Проверка статуса", stamp(c.status_time)],
+    ["Замер битрейта", stamp(c.rate_time)],
     ["Последний опрос", stamp(c.measured)],
     ["Кадр", stamp(c.shot)],
     ["Следующий опрос", stamp(c.next_poll)],
@@ -349,13 +359,13 @@ const collator = new Intl.Collator("ru", {
 let tableSort = { key: "name", descending: false };
 // Absolute timestamps keep the order stable as both timers tick.
 const sortValues = {
-  frame: (c) => Number(c.status === "ONLINE" && !!c.shot),
+  frame: (c) => Number(!!c.shot),
   name: (c) => c.name,
   ip: (c) => c.ip + ":" + c.port,
   probe: (c) => probes[c.probe].name,
   site: (c) => probes[c.probe].site,
   status: (c) => c.status,
-  rate: (c) => Number(c.rate),
+  rate: (c) => (c.rate_time ? Number(c.rate) : null),
   age: (c) => (c.last_frame == null ? null : -c.last_frame),
   remaining: (c) => (probes[c.probe].online ? c.next_poll : null),
   last_frame: (c) => c.last_frame,
@@ -412,22 +422,21 @@ function wallItem(c, tabular) {
   const link = channelUrl(c),
     p = probes[c.probe];
   const address = c.protocol.toUpperCase() + " · " + c.ip + ":" + c.port;
-  const frame =
-    c.status === "ONLINE"
-      ? '<img loading="lazy" alt="Кадр" src="/api/frame/' +
-        c.id +
-        "?v=" +
-        encodeURIComponent(c.shot) +
-        '">'
-      : c.status === "OFFLINE"
-        ? "NO SIGNAL"
-        : esc(c.status);
+  const frame = c.shot
+    ? '<img loading="lazy" alt="Кадр" src="/api/frame/' +
+      c.id +
+      "?v=" +
+      encodeURIComponent(c.shot) +
+      '">'
+    : c.status === "OFFLINE"
+      ? "NO SIGNAL"
+      : esc(c.status);
   const button = admin
     ? '<button type="button" class="' +
       (tabular ? "row-refresh" : "tile-refresh") +
       '" data-action="refresh" data-id="' +
       c.id +
-      '" aria-label="Обновить кадр — ' +
+      '" aria-label="Обновить канал — ' +
       esc(c.name) +
       '">' +
       (tabular ? "↻ Обновить" : "↻") +
@@ -440,7 +449,7 @@ function wallItem(c, tabular) {
       '" href="' +
       link +
       '"><figure>' +
-      (c.status === "ONLINE" ? frame : "") +
+      (c.shot ? frame : "") +
       "</figure></a></td>" +
       '<td><a href="' +
       link +
@@ -521,6 +530,7 @@ function render() {
       )
       .join("");
   }
+  $("manualPoll").hidden = !admin || !state || ![0, 2].includes(page);
   $("guide").hidden = route !== "probe-setup";
   if (!$("guide").hidden) {
     $("overview").hidden = $("detail").hidden = zoom.hidden = true;
@@ -529,6 +539,10 @@ function render() {
   if (!state) return;
   let { channels, settings, probes: sites } = state;
   const opened = page === 2 && !!id;
+  $("pollAll").hidden = opened;
+  $("queueCount").textContent = opened
+    ? ""
+    : "В очереди — " + channels.filter((c) => c.queued).length;
   const tabular = $("layout").value === "table";
   const showTable = page === 0 && tabular;
   $("sort").hidden = showTable;
@@ -658,10 +672,12 @@ function render() {
       const refresh = el.querySelector("[data-action=refresh]");
       if (refresh) {
         refresh.disabled = !!reason;
-        refresh.title = reason || "Обновить кадр и данные";
+        refresh.title = reason || "Обновить — " + pollLabel();
       }
       el.querySelector(".rate").textContent =
-        Number(c.rate).toFixed(2) + (tabular ? "" : " Мбит/с");
+        c.rate_time && probes[c.probe].online
+          ? Number(c.rate).toFixed(2) + (tabular ? "" : " Мбит/с")
+          : "—";
     });
     if (!rows.length)
       html =
@@ -768,7 +784,7 @@ function render() {
         "Адрес",
         "Источник / интерфейс",
         "Service ID",
-        "Кадр, с",
+        "Опрос, с",
         "Статус",
         "Мбит/с",
         "",
@@ -781,9 +797,12 @@ function render() {
         c.service || "—",
         c.interval || settings.interval,
         badge(c.status),
-        Number(c.rate).toFixed(2),
+        c.rate_time && probes[c.probe].online ? Number(c.rate).toFixed(2) : "—",
         admin
-          ? btn("channel", "Правка", c.id) +
+          ? (pollState(c)
+              ? "<small>" + esc(pollState(c)) + "</small> "
+              : btn("refresh", "Обновить", c.id)) +
+            btn("channel", "Правка", c.id) +
             btn("copy", "Копия", c.id) +
             btn("toggle", c.enabled ? "Отключить" : "Включить", c.id) +
             btn("remove", "Удалить", c.id)
@@ -806,7 +825,7 @@ const labels = {
   width: "Ширина, px",
   height: "Высота, px",
   quality: "Качество JPEG, %",
-  interval: "Интервал кадров, с",
+  interval: "Интервал опроса, с",
   timeout: "Потеря сигнала, с",
   warning: "Срок актуальности кадра, с",
 };
@@ -853,13 +872,34 @@ document.addEventListener("click", async (e) => {
     return notify("Ссылка скопирована");
   }
   if (a === "refresh" && admin) {
+    const mode = $("pollMode").value;
+    if (
+      i === "all" &&
+      !confirm(
+        "Запросить «" +
+          pollLabel() +
+          "» для всех включённых каналов на всех подключённых пробниках? Фильтры не учитываются.",
+      )
+    )
+      return;
     e.target.disabled = true;
     try {
-      await api("/api/channels/" + i + "/refresh", {});
-      notify("Запрошены кадр и данные канала");
+      const result = await api(
+        "/api/channels/" + i + "/refresh?mode=" + mode,
+        {},
+      );
+      if (i === "all") {
+        const skipped = Object.entries(result.skipped).map(
+          ([reason, n]) => reason + " — " + n,
+        );
+        notify(
+          ["Добавлено в очередь — " + result.count, ...skipped].join(". "),
+        );
+      } else notify("Запрос отправлен");
     } catch (error) {
-      e.target.disabled = false;
       notify(error.message);
+    } finally {
+      e.target.disabled = false;
     }
     return;
   }
@@ -967,7 +1007,7 @@ document.addEventListener("click", async (e) => {
         field("service", "Service ID", c.service, "number") +
         field(
           "interval",
-          "Интервал кадров, с",
+          "Интервал опроса, с",
           c.interval,
           "number",
           'min="1"',

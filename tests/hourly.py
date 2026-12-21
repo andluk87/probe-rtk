@@ -1,4 +1,4 @@
-"""Verify migration from the ten-minute schedule and timestamps exposed to the wall."""
+"""Verify migration from the hourly schedule and timestamps exposed to the wall."""
 
 import asyncio
 import json
@@ -19,14 +19,14 @@ async def check():
     )
     await app.save([c])
     with app.db:
-        app.q("pragma user_version=1")
+        app.q("pragma user_version=2")
         app.q(
             "update settings set body=?",
-            (json.dumps(dict(app.settings(), interval=600, quality=82)),),
+            (json.dumps(dict(app.settings(), interval=3600, quality=82)),),
         )
     rev = app.getprobe(site)["revision"]
     app.migrate_schedule()
-    assert app.settings()["interval"] == 3600 and app.settings()["quality"] == 82
+    assert app.settings()["interval"] == 86400 and app.settings()["quality"] == 82
     assert app.channels()[0]["interval"] is None
     assert app.getprobe(site)["revision"] == rev + 1
     app.health[site] = dict(last=app.time.time(), ack=rev + 1)
@@ -38,7 +38,18 @@ async def check():
     assert item["shot"] is None and item["status"] == "OFFLINE"
     assert round(snapshot["now"] - item["last_frame"]) == 30
     assert round(item["next_poll"] - snapshot["now"]) == 120
+    app.connections[site] = object()
+    app.health[site]["stats"] = dict(on_demand=True)
+    assert (await app.refresh_channel("all", "status"))["count"] == 0
+    app.health[site]["stats"]["selective"] = True
+    assert (await app.refresh_channel("all", "status"))["count"] == 1
+    assert app.pending[c.id].startswith("status:")
+    assert (await app.refresh_channel("all", "rate"))["count"] == 0
+    app.pending.clear()
+    assert (await app.refresh_channel(c.id, "frame"))["request"].startswith("frame:")
+    app.pending.clear()
     app.health.clear()
+    assert (await app.refresh_channel("all"))["count"] == 0
     assert app.snapshot()["channels"][0]["next_poll"] is None
     await app.save([c])
     app.migrate_schedule()
@@ -49,4 +60,4 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         os.chdir(tmp)
         asyncio.run(check())
-    print("Hourly migration, timestamps and offline state passed")
+    print("Daily migration, timestamps and offline state passed")

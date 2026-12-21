@@ -89,11 +89,27 @@ async def test():
         assert monitor.channels[5].report()["completed"] == "manual"
         await monitor.apply(dict(cfg, channels=[]))
         await monitor.worker
-        # 100 enabled channels start every 36 seconds in a 3600-second cycle.
+        # Each selective poll changes just one timestamp, even without a prior full poll.
+        release.set()
+        ch = agent.Channel(cfg["channels"][0], cfg)
+        for mode, attr in (
+            ("status", "status_time"),
+            ("rate", "rate_time"),
+            ("frame", "shot"),
+        ):
+            before = ch.report()
+            await ch.poll(mode)
+            after = ch.report()
+            for key in ("status_time", "rate_time", "shot"):
+                assert (after[key] != before[key]) == (key == attr)
+            active.clear()
+        assert ch.status == "ONLINE" and ch.rate == 2.5 and ch.jpeg == b"jpeg"
+        # 100 enabled channels start every 864 seconds in a daily cycle.
+        cfg["settings"]["interval"] = 86400
         hundred = [dict(cfg["channels"][0], id=i) for i in range(100)]
         await monitor.apply(dict(cfg, channels=hundred))
         due = [c.due for c in monitor.channels.values()]
-        assert [round(t - due[0]) for t in due] == list(range(0, 3600, 36))
+        assert [round(t - due[0]) for t in due] == list(range(0, 86400, 864))
         await monitor.apply(dict(cfg, channels=[]))
         await monitor.worker
     print("Sequential polling, failure isolation, disabled channel, cancellation OK")

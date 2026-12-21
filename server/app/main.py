@@ -126,14 +126,14 @@ async def viewer(b: Login):
     user(b.name, b.password, "Viewer")
 
 
-DEFAULT_INTERVAL = 3600
+DEFAULT_INTERVAL = 86400
 
 
 class Settings(BaseModel):
     width: int = Field(320, ge=80, le=1280, multiple_of=2)
     height: int = Field(180, ge=46, le=720, multiple_of=2)
     quality: int = Field(75, ge=1, le=100)
-    interval: int = Field(DEFAULT_INTERVAL, ge=1, le=3600)
+    interval: int = Field(DEFAULT_INTERVAL, ge=1, le=DEFAULT_INTERVAL)
     timeout: int = Field(3, ge=1, le=120)
     warning: int = Field(30, ge=2, le=7200)
 
@@ -145,7 +145,7 @@ def settings():
 
 def migrate_schedule():
     # Apply the new default to installed channels once, preserving subsequent edits.
-    if q("pragma user_version").fetchone()[0] >= 2:
+    if q("pragma user_version").fetchone()[0] >= 3:
         return
     with db:
         cfg = settings()
@@ -157,7 +157,7 @@ def migrate_schedule():
                 c["interval"] = None
                 q("update channels set body=? where id=?", (json.dumps(c), row["id"]))
         q("update probes set revision=revision+1")
-        q("pragma user_version=2")
+        q("pragma user_version=3")
 
 
 migrate_schedule()
@@ -385,7 +385,7 @@ class Channel(BaseModel):
     source: ipaddress.IPv4Address | None = None
     iface: str = Field("", max_length=15)
     service: int | None = Field(None, ge=1, le=65535)
-    interval: int | None = Field(None, ge=1, le=3600)
+    interval: int | None = Field(None, ge=1, le=DEFAULT_INTERVAL)
     enabled: bool = True
 
 
@@ -432,26 +432,48 @@ async def index():
     return FileResponse("web/index.html")
 
 
-@app.post("/api/channels/{i}/refresh", dependencies=[Depends(admin)])
-async def refresh_channel(i: str):
-    row = q("select probe,body from channels where id=?", (i,)).fetchone()
-    if not row:
-        raise HTTPException(404, "Канал удалён")
-    if not json.loads(row["body"])["enabled"]:
-        raise HTTPException(409, "Мониторинг отключён")
-    site = row["probe"]
+RefreshMode = Literal["all", "status", "rate", "frame"]
+
+
+def queue_refresh(c, mode):
+    if not c["enabled"]:
+        return "Мониторинг отключён"
+    site = c["probe"]
     h = health.get(site, {})
     if site not in connections or time.time() - h.get("last", 0) >= 15:
-        raise HTTPException(409, "Пробник не подключён")
-    if not h.get("stats", {}).get("on_demand"):
-        raise HTTPException(409, "Обновите пробник до версии 1.2")
-    token = pending.setdefault(i, uid())
-    return {"request": token}
+        return "Пробник не подключён"
+    stats = h.get("stats", {})
+    if not stats.get("on_demand") or (mode != "all" and not stats.get("selective")):
+        return "Обновите пробник до версии 1.3"
+    if c["id"] in pending:
+        return "Канал уже в очереди"
+    pending[c["id"]] = mode + ":" + uid()
+
+
+@app.post("/api/channels/{i}/refresh", dependencies=[Depends(admin)])
+async def refresh_channel(i: str, mode: RefreshMode = "all"):
+    if i == "all":
+        count = 0
+        skipped = {}
+        for c in channels():
+            reason = queue_refresh(c, mode)
+            if reason:
+                skipped[reason] = skipped.get(reason, 0) + 1
+            else:
+                count += 1
+        return dict(count=count, skipped=skipped)
+    row = q("select body from channels where id=?", (i,)).fetchone()
+    if not row:
+        raise HTTPException(404, "Канал удалён")
+    reason = queue_refresh(json.loads(row["body"]), mode)
+    if reason:
+        raise HTTPException(409, reason)
+    return {"request": pending[i]}
 
 
 @app.get("/api/frame/{i}")
 async def frame(i: str, a=Depends(auth)):
-    if i not in images or live.get(i, {}).get("status") != "ONLINE":
+    if i not in images or live.get(i, {}).get("shot") != images[i][0]:
         raise HTTPException(404)
     return Response(
         images[i][1],
@@ -538,6 +560,8 @@ async def agent(ws: WebSocket):
                     rate=m["rate"],
                     shot=m.get("shot"),
                     time=m.get("time"),
+                    status_time=m.get("status_time", m.get("time")),
+                    rate_time=m.get("rate_time", m.get("time")),
                     error=str(m.get("error", ""))[:300],
                 )
             await ws.send_json(
@@ -575,13 +599,15 @@ def snapshot():
         elif not reporting:
             status = "UNKNOWN"
         shot = m.get("shot")
-        if status == "ONLINE" and (not shot or images.get(k, (None,))[0] != shot):
-            status = "WARNING"
+        if not reporting or images.get(k, (None,))[0] != shot:
+            shot = None
         c.update(
             slug=links.get(k, k),
             status=status,
             last_frame=images.get(k, (None,))[0],
             measured=m.get("time"),
+            status_time=m.get("status_time"),
+            rate_time=m.get("rate_time"),
             next_poll=m.get("next_poll") if reporting else None,
             queued=k in pending,
             active=reporting and p.get("active") == k,
