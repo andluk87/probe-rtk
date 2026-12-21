@@ -2,147 +2,114 @@ import asyncio, time, os, ssl, json, base64, socket
 from pathlib import Path
 from websockets.asyncio.client import connect
 from websockets.exceptions import WebSocketException
-from receiver import Receiver, payload
+from receiver import sample
 from screenshot import decode
 
 D = Path("data")
 D.mkdir(exist_ok=True)
 cache = D / "config.json"
-decoders = asyncio.Semaphore(max(1, int(os.getenv("DECODERS", "4"))))
-captures = asyncio.Semaphore(80)
 
 
 class Channel:
-    def __init__(self, c, s, receiver, phase):
+    def __init__(self, c, cfg):
         self.c = c
-        self.s = s
-        self.receiver = receiver
-        self.count = 0
-        self.tick = self.start = time.monotonic()
-        self.last = 0
-        self.arrival = 0
-        self.buf = None
+        self.s = cfg["settings"]
+        self.key = (c["ip"], c["port"], c["iface"] or cfg["iface"], c["source"])
+        self.interval = c["interval"] or self.s["interval"]
+        self.due = 0
+        self.jpeg = self.shot = self.measured = None
         self.rate = 0
-        self.shot = None
-        self.jpeg = None
-        self.updated = 0
+        self.status = "UNKNOWN"
         self.error = ""
-        self.interval = c["interval"] or s["interval"]
-        self.task = asyncio.create_task(self.capture(phase))
 
-    def ingest(self, b, t):
-        self.count += len(b)
-        if t - self.last >= self.s["timeout"]:
-            self.arrival = t
-            self.shot = self.jpeg = None
-        self.last = t
-        if self.buf is not None and len(self.buf) < 6 * 1024 * 1024:
-            self.buf.extend(payload(b, self.c["protocol"]))
-
-    def measure(self, t):
-        self.rate = round(self.count * 8 / (t - self.tick) / 1e6, 2)
-        self.count = 0
-        self.tick = t
-        if t - self.last >= self.s["timeout"]:
-            self.shot = self.jpeg = None
-
-    def report(self, t):
-        if not self.last and t - self.start < self.s["timeout"]:
-            status = "UNKNOWN"
-        elif t - self.last >= self.s["timeout"]:
-            status = "OFFLINE"
-        elif self.shot and t - self.updated <= self.s["warning"]:
-            status = "ONLINE"
-        elif t - self.arrival < self.s["warning"]:
-            status = "UNKNOWN"
-        else:
-            status = "WARNING"
+    def report(self):
         return dict(
             id=self.c["id"],
-            status=status,
-            rate=self.rate if status != "OFFLINE" else 0,
+            status=self.status,
+            rate=self.rate,
             shot=self.shot,
-            time=time.time(),
-            error=self.receiver.error or self.error,
+            time=self.measured,
+            error=self.error,
         )
 
-    async def capture(self, phase):
-        await asyncio.sleep(phase)
-        while True:
-            start = time.monotonic()
-            try:
-                async with captures:
-                    self.buf = bytearray()
-                    await asyncio.sleep(min(2.5, max(0.85, self.interval * 0.65)))
-                    buf, self.buf = self.buf, None
-                    sampled_at = time.monotonic()
-                    if buf:
-                        async with decoders:
-                            jpeg = await decode(buf, self.c["service"], self.s)
-                        if (
-                            jpeg
-                            and time.monotonic() - self.last < self.s["timeout"]
-                            and self.arrival <= sampled_at
-                        ):
-                            self.shot = time.time()
-                            self.updated = time.monotonic()
-                            self.jpeg = jpeg
-                            self.error = ""
-                        else:
-                            self.error = "FFmpeg: no video frame"
-            except (OSError, TimeoutError) as e:
-                self.error = str(e) or "FFmpeg timeout"
-            await asyncio.sleep(max(0.1, start + self.interval - time.monotonic()))
+    async def poll(self):
+        self.due = time.monotonic() + self.interval
+        duration = min(2.5, max(1.0, self.interval * 0.65))
+        rate, buf = await sample(
+            self.key, self.c["protocol"], self.s["timeout"], duration
+        )
+        measured = time.time()
+        jpeg = None
+        if buf:
+            jpeg = await decode(buf, self.c["service"], self.s)
+        # Commit a complete result. Waiting in the queue is not signal loss.
+        self.measured = measured
+        self.rate = rate
+        self.error = ""
+        if buf is None:
+            self.status = "OFFLINE"
+        elif jpeg:
+            self.status = "ONLINE"
+        else:
+            self.error = "FFmpeg: no video frame"
+            if self.shot and measured - self.shot <= self.s["warning"]:
+                return
+            self.status = "WARNING"
+        self.jpeg = jpeg
+        self.shot = measured if jpeg else None
 
 
 class Monitor:
     def __init__(self):
         self.cfg = {}
         self.channels = {}
-        self.receivers = {}
+        self.worker = None
 
     async def apply(self, cfg):
+        desired = {x["id"]: x for x in cfg["channels"] if x["enabled"]}
         reset = any(
             cfg.get(k) != self.cfg.get(k)
             for k in ("id", "restart", "settings", "iface")
         )
-        desired = {x["id"]: x for x in cfg["channels"] if x["enabled"]}
-        pending = []
-        for i, c in list(self.channels.items()):
-            if reset or desired.get(i) != c.c:
-                c.receiver.channels.remove(c)
-                c.task.cancel()
-                pending.append(c.task)
+        # Wait for the previous socket and FFmpeg child to exit before replacing the queue.
+        if self.worker:
+            self.worker.cancel()
+            await asyncio.gather(self.worker, return_exceptions=True)
+        if reset:
+            self.channels.clear()
+        for i in list(self.channels):
+            if i not in desired:
                 del self.channels[i]
-        for key, r in list(self.receivers.items()):
-            if not r.channels:
-                r.task.cancel()
-                pending.append(r.task)
-                del self.receivers[key]
-        await asyncio.gather(*pending, return_exceptions=True)
-        for n, (i, c) in enumerate(desired.items()):
-            if i in self.channels:
-                continue
-            key = (c["ip"], c["port"], c["iface"] or cfg["iface"], c["source"])
-            if key not in self.receivers:
-                self.receivers[key] = Receiver(key)
-            r = self.receivers[key]
-            phase = n / len(desired) * (c["interval"] or cfg["settings"]["interval"])
-            channel = Channel(c, cfg["settings"], r, phase)
-            self.channels[i] = channel
-            r.channels.append(channel)
+        for i, c in desired.items():
+            if i not in self.channels or self.channels[i].c != c:
+                self.channels[i] = Channel(c, cfg)
         tmp = cache.with_suffix(".tmp")
         tmp.write_text(json.dumps(cfg))
         tmp.replace(cache)
         self.cfg = cfg
-        await asyncio.sleep(0)
+        self.worker = asyncio.create_task(self.run())
 
-    async def meter(self):
-        while True:
-            await asyncio.sleep(1)
+    async def run(self):
+        while self.channels:
             now = time.monotonic()
-            for c in self.channels.values():
-                c.measure(now)
+            for i, c in self.channels.items():
+                if c.due <= now:
+                    break
+            else:
+                await asyncio.sleep(min(x.due for x in self.channels.values()) - now)
+                continue
+            # Rotate after each attempt, including timeouts and socket errors.
+            try:
+                await c.poll()
+            except Exception as exc:
+                c.error = str(exc) or type(exc).__name__
+                c.status = "WARNING"
+                c.rate = 0
+                c.measured = time.time()
+                c.shot = c.jpeg = None
+                print("Poll failed", i, c.error, flush=True)
+            self.channels[i] = self.channels.pop(i)
+            await asyncio.sleep(0)
 
     async def sync(self, ws):
         sent = {}
@@ -152,7 +119,7 @@ class Monitor:
             metrics = []
             size = 0
             for i, c in self.channels.items():
-                m = c.report(t)
+                m = c.report()
                 if c.jpeg and c.shot != sent.get(i) and size < 12 * 1024**2:
                     m["jpeg"] = base64.b64encode(c.jpeg).decode()
                     sent[i] = c.shot
@@ -193,7 +160,7 @@ def stats():
     return dict(
         cpu=round(busy, 1),
         ram=round(100 * (1 - mem["MemAvailable"] / mem["MemTotal"]), 1),
-        version="1.0",
+        version="1.1-sequential",
         interfaces=[x[1] for x in socket.if_nameindex()],
     )
 
@@ -202,7 +169,7 @@ async def main():
     monitor = Monitor()
     if cache.exists():
         await monitor.apply(json.loads(cache.read_text()))
-    meter = asyncio.create_task(monitor.meter())
+    print("Sequential polling: one stream at a time", flush=True)
     url = os.environ["SERVER_URL"].rstrip("/")
     if not url.startswith("https://"):
         raise ValueError("HTTPS required")

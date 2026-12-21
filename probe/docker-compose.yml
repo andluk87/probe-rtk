@@ -9,7 +9,6 @@ services:
     volumes: ["./data:/app/data"]
     environment:
       SERVER_URL: ${SERVER_URL:-https://localhost:8080}
-      DECODERS: ${DECODERS:-4}
       PROBE_TOKEN_FILE: /app/data/token.txt
     security_opt: ["no-new-privileges:true"]
     user: "${APP_USER:-0:0}"

@@ -1,4 +1,4 @@
-import asyncio, fcntl, ipaddress, socket, struct, time
+import asyncio, fcntl, ipaddress, socket, struct
 
 
 def payload(b, protocol):
@@ -49,28 +49,35 @@ def listen(ip, port, iface, source):
         raise
 
 
-class Receiver:
-    def __init__(self, key):
-        self.key = key
-        self.channels = []
-        self.error = ""
-        self.task = asyncio.create_task(self.run())
-
-    async def run(self):
-        loop = asyncio.get_running_loop()
-        while True:
-            try:
-                with listen(*self.key) as sock:
-                    self.error = ""
-                    while True:
-                        for _ in range(64):
-                            b, src = await loop.sock_recvfrom(sock, 65535)
-                            if not b or (self.key[3] and src[0] != self.key[3]):
-                                continue
-                            now = time.monotonic()
-                            for c in self.channels:
-                                c.ingest(b, now)
+async def sample(key, protocol, timeout, duration):
+    """Wait for a source, then measure one bounded sample before leaving the group."""
+    loop = asyncio.get_running_loop()
+    with listen(*key) as sock:
+        buf = bytearray()
+        count = 0
+        start = None
+        deadline = loop.time() + timeout
+        try:
+            async with asyncio.timeout_at(deadline) as timer:
+                while True:
+                    b, src = await loop.sock_recvfrom(sock, 65535)
+                    now = loop.time()
+                    if now >= deadline:
+                        break
+                    if not b or (key[3] and src[0] != key[3]):
                         await asyncio.sleep(0)
-            except OSError as e:
-                self.error = str(e)
-                await asyncio.sleep(2)
+                        continue
+                    if start is None:
+                        start = now
+                        deadline = start + duration
+                        timer.reschedule(deadline)
+                    count += len(b)
+                    if len(buf) < 6 * 1024**2:
+                        buf.extend(payload(b, protocol))
+                    # A busy socket can stay readable without yielding.
+                    await asyncio.sleep(0)
+        except TimeoutError:
+            pass
+        if start is None:
+            return 0, None
+        return round(count * 8 / (loop.time() - start) / 1e6, 2), buf

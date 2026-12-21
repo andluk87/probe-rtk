@@ -1,0 +1,77 @@
+"""Run inside the probe image with python - < tests/sequential.py."""
+
+import asyncio
+from unittest.mock import patch
+from pathlib import Path
+import tempfile
+import agent
+
+
+async def test():
+    attempts = []
+    active = set()
+    overlaps = []
+    complete = asyncio.Event()
+    release = asyncio.Event()
+
+    async def sample(key, *args):
+        port = key[1]
+        if active:
+            overlaps.append(port)
+        active.add(port)
+        attempts.append(port)
+        await asyncio.sleep(0.001)
+        if port == 1002:
+            active.remove(port)
+            return 0, None
+        if port == 1003:
+            active.remove(port)
+            raise OSError("test socket failure")
+        return 2.5, bytes([port - 1000])
+
+    async def decode(buf, *args):
+        try:
+            if len(attempts) == 5:
+                complete.set()
+                await release.wait()
+            await asyncio.sleep(0.001)
+            return b"jpeg"
+        finally:
+            active.discard(buf[0] + 1000)
+
+    cfg = dict(
+        settings=dict(interval=0.001, timeout=1, warning=30),
+        iface="",
+        channels=[
+            dict(
+                id=i,
+                enabled=i != 4,
+                ip="127.0.0.1",
+                port=1000 + i,
+                source=None,
+                iface="",
+                interval=None,
+                protocol="udp",
+                service=None,
+            )
+            for i in range(1, 6)
+        ],
+    )
+    monitor = agent.Monitor()
+    with tempfile.TemporaryDirectory() as d, patch.object(
+        agent, "cache", Path(d) / "cfg.json"
+    ), patch.object(agent, "sample", sample), patch.object(agent, "decode", decode):
+        await monitor.apply(cfg)
+        await asyncio.wait_for(complete.wait(), 2)
+        assert not overlaps and attempts == [1001, 1002, 1003, 1005, 1001], attempts
+        assert monitor.channels[1].report()["status"] == "ONLINE"
+        assert monitor.channels[2].status == "OFFLINE"
+        assert monitor.channels[3].status == "WARNING"
+        assert monitor.channels[5].rate == 2.5
+        await monitor.apply(dict(cfg, channels=[]))
+        await monitor.worker
+        assert not active and not monitor.channels
+    print("Sequential polling, failure isolation, disabled channel, cancellation OK")
+
+
+asyncio.run(test())
