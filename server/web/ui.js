@@ -126,9 +126,15 @@ function prefs() {
     () =>
       api(
         "/api/prefs",
-        Object.fromEntries(
-          controls.map((k) => [k, k === "issues" ? $(k).checked : $(k).value]),
-        ),
+        {
+          tableSort,
+          ...Object.fromEntries(
+            controls.map((k) => [
+              k,
+              k === "issues" ? $(k).checked : $(k).value,
+            ]),
+          ),
+        },
         "PUT",
       ),
     300,
@@ -177,6 +183,14 @@ function connect() {
           )
             $(k).value = me.prefs[k];
         }
+      const saved = me.prefs.tableSort;
+      if (
+        saved &&
+        Object.hasOwn(sortValues, saved.key) &&
+        (admin || saved.key !== "action")
+      ) {
+        tableSort = { key: saved.key, descending: saved.descending === true };
+      }
       first = false;
     }
     render();
@@ -306,6 +320,72 @@ function duration(seconds) {
     .map((n) => String(n).padStart(2, "0"))
     .join(":");
 }
+const collator = new Intl.Collator("ru", {
+  numeric: true,
+  sensitivity: "base",
+});
+let tableSort = { key: "name", descending: false };
+// Absolute timestamps keep the order stable as both timers tick.
+const sortValues = {
+  frame: (c) => Number(c.status === "ONLINE" && !!c.shot),
+  name: (c) => c.name,
+  ip: (c) => c.ip + ":" + c.port,
+  probe: (c) => probes[c.probe].name,
+  site: (c) => probes[c.probe].site,
+  status: (c) => c.status,
+  rate: (c) => Number(c.rate),
+  age: (c) => (c.last_frame == null ? null : -c.last_frame),
+  remaining: (c) => (probes[c.probe].online ? c.next_poll : null),
+  last_frame: (c) => c.last_frame,
+  action: (c) => Number(!!pollState(c)),
+};
+const headers = $("monitorTable").querySelectorAll("th button[data-sort]");
+for (const button of headers)
+  button.onclick = () => {
+    const key = button.dataset.sort;
+    tableSort = {
+      key,
+      descending: key === tableSort.key && !tableSort.descending,
+    };
+    $("monitorTable").scrollTop = 0;
+    prefs();
+    render();
+  };
+function sortTable(rows) {
+  const { key, descending } = tableSort;
+  for (const button of headers) {
+    const th = button.parentElement;
+    if (button.dataset.sort === key)
+      th.setAttribute("aria-sort", descending ? "descending" : "ascending");
+    else th.removeAttribute("aria-sort");
+  }
+  const value = sortValues[key];
+  rows.sort((a, b) => {
+    const x = value(a),
+      y = value(b);
+    if (x == null || y == null) return Number(x == null) - Number(y == null);
+    const cmp = typeof x === "number" ? x - y : collator.compare(x, y);
+    return descending ? -cmp : cmp;
+  });
+}
+const zoom = $("frameZoom");
+$("monitorRows").addEventListener("pointerover", (e) => {
+  if (e.target.tagName !== "IMG" || e.pointerType === "touch") return;
+  const r = e.target.getBoundingClientRect();
+  zoom.src = e.target.src;
+  zoom.hidden = false;
+  zoom.style.left =
+    Math.min(r.right + 10, innerWidth - zoom.offsetWidth - 8) + "px";
+  zoom.style.top =
+    Math.max(
+      4,
+      Math.min(r.top, innerHeight - (zoom.offsetWidth * 9) / 16 - 12),
+    ) + "px";
+});
+$("monitorRows").addEventListener("pointerout", () => (zoom.hidden = true));
+$("monitorTable").addEventListener("scroll", () => (zoom.hidden = true));
+window.addEventListener("scroll", () => (zoom.hidden = true));
+
 function wallItem(c, tabular) {
   const link = channelUrl(c),
     p = probes[c.probe];
@@ -333,26 +413,28 @@ function wallItem(c, tabular) {
     : "";
   if (tabular)
     return (
-      '<td><a href="' +
+      '<td><a aria-label="Кадр — ' +
+      esc(c.name) +
+      '" href="' +
       link +
       '"><figure>' +
-      frame +
+      (c.status === "ONLINE" ? frame : "") +
       "</figure></a></td>" +
       '<td><a href="' +
       link +
       '"><b>' +
       esc(c.name) +
-      "</b></a><br><small>" +
+      "</b></a></td><td>" +
       esc(address) +
-      "</small></td>" +
+      "</td>" +
       "<td>" +
       esc(p.name) +
-      "<br><small>" +
+      "</td><td>" +
       esc(p.site) +
-      "</small></td>" +
+      "</td>" +
       "<td>" +
       badge(c.status) +
-      '<div class="row-state" hidden></div></td><td class="rate"></td>' +
+      '<span class="row-state" hidden></span></td><td class="rate"></td>' +
       '<td><time class="age"></time></td><td><time class="remaining"></time></td><td>' +
       clock(c.last_frame) +
       "</td>" +
@@ -422,6 +504,8 @@ function render() {
   const opened = page === 2 && !!id;
   const tabular = $("layout").value === "table";
   const showTable = page === 0 && tabular;
+  $("sort").hidden = showTable;
+  if (!showTable) zoom.hidden = true;
   $("tiles").hidden = page !== 0 || tabular;
   if ($("tiles").hidden && $("tiles").childElementCount)
     $("tiles").replaceChildren();
@@ -471,11 +555,13 @@ function render() {
         .includes($("search").value.toLowerCase()),
   );
   let k = $("sort").value;
-  rows.sort((a, b) =>
-    k === "rate"
-      ? b.rate - a.rate
-      : String(a[k]).localeCompare(String(b[k]), "ru", { numeric: true }),
-  );
+  if (showTable) sortTable(rows);
+  else
+    rows.sort((a, b) =>
+      k === "rate"
+        ? b.rate - a.rate
+        : String(a[k]).localeCompare(String(b[k]), "ru", { numeric: true }),
+    );
   $("actions").innerHTML = "";
   let html = "";
 

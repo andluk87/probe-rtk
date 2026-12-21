@@ -411,19 +411,96 @@
         }
       }
       #monitorTable {
-        overflow-x: auto;
+        overflow: auto;
+        max-height: calc(100vh - 60px);
       }
       #monitorTable table {
         margin: 0;
+        font-size: 12px;
+        line-height: 16px;
+        font-variant-numeric: tabular-nums;
+      }
+      #monitorTable th {
+        position: sticky;
+        top: 0;
+        z-index: 3;
+        background: #182332;
+        padding: 0;
+      }
+      #monitorTable th button {
+        width: 100%;
+        text-align: left;
+        background: none;
+        border: 0;
+        padding: 7px 6px;
+        color: inherit;
+      }
+      #monitorTable th button::after {
+        content: "↕";
+        margin-left: 4px;
+        opacity: 0.55;
+      }
+      #monitorTable th[aria-sort] button,
+      #monitorTable th button:hover {
+        color: var(--a);
+      }
+      #monitorTable th[aria-sort="ascending"] button::after {
+        content: "↑";
+        opacity: 1;
+      }
+      #monitorTable th[aria-sort="descending"] button::after {
+        content: "↓";
+        opacity: 1;
       }
       #monitorTable td {
-        padding: 6px 10px;
+        padding: 0 6px;
+        height: 18px;
       }
       #monitorTable figure {
-        width: 96px;
-        font-size: 9px;
+        width: 30px;
+        height: 17px;
+        font-size: 0;
         letter-spacing: 0;
-        border-radius: 4px;
+        border-radius: 2px;
+      }
+      #monitorTable figure:empty::after {
+        content: "—";
+        font-size: 12px;
+      }
+      #monitorTable .age,
+      #monitorTable .remaining {
+        font-size: 12px;
+      }
+      #monitorTable .row-refresh {
+        display: block;
+        padding: 0 6px;
+        line-height: 16px;
+        font-size: 11px;
+        border: 0;
+        border-radius: 3px;
+      }
+      #monitorTable .row-state {
+        margin-left: 6px;
+      }
+      #monitorTable td:first-child {
+        text-align: center;
+      }
+      #monitorTable td:first-child a {
+        display: block;
+        width: 30px;
+        margin: auto;
+      }
+      #monitorTable tbody tr:nth-child(even):not(.polling):not(:hover) {
+        background: #0e1621;
+      }
+      #frameZoom {
+        position: fixed;
+        z-index: 5;
+        pointer-events: none;
+        width: min(320px, 70vw);
+        border: 1px solid var(--line);
+        border-radius: 6px;
+        box-shadow: 0 5px 16px #0009;
       }
       #monitorTable tr.polling {
         background: #14343c;
@@ -624,15 +701,65 @@
             <table>
               <thead>
                 <tr>
-                  <th>Кадр</th>
-                  <th>Канал</th>
-                  <th>Пробник</th>
-                  <th>Статус</th>
-                  <th>Мбит/с</th>
-                  <th>Возраст кадра</th>
-                  <th>До опроса</th>
-                  <th>Последний кадр</th>
-                  <th id="refreshHeader">Действие</th>
+                  <th scope="col">
+                    <button
+                      type="button"
+                      data-sort="frame"
+                      title="По наличию кадра"
+                    >
+                      Кадр
+                    </button>
+                  </th>
+                  <th scope="col">
+                    <button type="button" data-sort="name">Канал</button>
+                  </th>
+                  <th scope="col">
+                    <button
+                      type="button"
+                      data-sort="ip"
+                      title="По IP-адресу и порту"
+                    >
+                      Адрес
+                    </button>
+                  </th>
+                  <th scope="col">
+                    <button type="button" data-sort="probe">Пробник</button>
+                  </th>
+                  <th scope="col">
+                    <button type="button" data-sort="site">Площадка</button>
+                  </th>
+                  <th scope="col">
+                    <button type="button" data-sort="status">Статус</button>
+                  </th>
+                  <th scope="col">
+                    <button type="button" data-sort="rate">Мбит/с</button>
+                  </th>
+                  <th scope="col">
+                    <button type="button" data-sort="age">Возраст кадра</button>
+                  </th>
+                  <th scope="col">
+                    <button type="button" data-sort="remaining">
+                      До опроса
+                    </button>
+                  </th>
+                  <th scope="col">
+                    <button
+                      type="button"
+                      data-sort="last_frame"
+                      title="По дате и времени кадра"
+                    >
+                      Последний кадр
+                    </button>
+                  </th>
+                  <th scope="col" id="refreshHeader">
+                    <button
+                      type="button"
+                      data-sort="action"
+                      title="По доступности обновления"
+                    >
+                      Действие
+                    </button>
+                  </th>
                 </tr>
               </thead>
               <tbody id="monitorRows"></tbody>
@@ -643,6 +770,7 @@
       </main>
     </div>
     <dialog id="dialog"><form id="edit"></form></dialog>
+    <img id="frameZoom" alt="" hidden />
     <div id="notice"></div>
     <script src="/ui.js"></script>
   </body>
