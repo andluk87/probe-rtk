@@ -15,6 +15,7 @@ const controls = [
   "status",
   "sort",
   "cols",
+  "layout",
 ];
 const options = (pairs, v) =>
   pairs
@@ -299,6 +300,103 @@ function detail(path) {
     .map(([k, v]) => "<dt>" + k + "</dt><dd>" + v + "</dd>")
     .join("");
 }
+function duration(seconds) {
+  const t = Math.max(0, seconds);
+  return [Math.floor(t / 3600), Math.floor(t / 60) % 60, t % 60]
+    .map((n) => String(n).padStart(2, "0"))
+    .join(":");
+}
+function wallItem(c, tabular) {
+  const link = channelUrl(c),
+    p = probes[c.probe];
+  const address = c.protocol.toUpperCase() + " · " + c.ip + ":" + c.port;
+  const frame =
+    c.status === "ONLINE"
+      ? '<img loading="lazy" alt="Кадр" src="/api/frame/' +
+        c.id +
+        "?v=" +
+        encodeURIComponent(c.shot) +
+        '">'
+      : c.status === "OFFLINE"
+        ? "NO SIGNAL"
+        : esc(c.status);
+  const button = admin
+    ? '<button type="button" class="' +
+      (tabular ? "row-refresh" : "tile-refresh") +
+      '" data-action="refresh" data-id="' +
+      c.id +
+      '" aria-label="Обновить кадр — ' +
+      esc(c.name) +
+      '">' +
+      (tabular ? "↻ Обновить" : "↻") +
+      "</button>"
+    : "";
+  if (tabular)
+    return (
+      '<td><a href="' +
+      link +
+      '"><figure>' +
+      frame +
+      "</figure></a></td>" +
+      '<td><a href="' +
+      link +
+      '"><b>' +
+      esc(c.name) +
+      "</b></a><br><small>" +
+      esc(address) +
+      "</small></td>" +
+      "<td>" +
+      esc(p.name) +
+      "<br><small>" +
+      esc(p.site) +
+      "</small></td>" +
+      "<td>" +
+      badge(c.status) +
+      '<div class="row-state" hidden></div></td><td class="rate"></td>' +
+      '<td><time class="age"></time></td><td><time class="remaining"></time></td><td>' +
+      clock(c.last_frame) +
+      "</td>" +
+      (admin ? "<td>" + button + "</td>" : "")
+    );
+  return (
+    '<a class="open-channel" href="' +
+    link +
+    '" aria-label="' +
+    esc(c.name) +
+    '"></a><figure>' +
+    frame +
+    "<time>" +
+    clock(c.shot) +
+    '</time></figure><div><i class="dot"></i><b>' +
+    esc(c.name) +
+    '</b><span class="rate"></span></div>' +
+    "<footer><small>" +
+    esc(p.name) +
+    "</small><small>" +
+    esc(address) +
+    "</small></footer>" +
+    '<div class="timers"><small>Возраст кадра<time class="age"></time></small><small>До опроса<time class="remaining"></time></small></div>' +
+    '<em class="poll-label" hidden></em>' +
+    button
+  );
+}
+function updateTimers(el, c, now) {
+  const age = el.querySelector(".age"),
+    remaining = el.querySelector(".remaining");
+  age.textContent = c.last_frame
+    ? duration(Math.floor(now - c.last_frame))
+    : "—";
+  age.title = stamp(c.last_frame);
+  remaining.textContent =
+    !c.next_poll || !probes[c.probe].online
+      ? "—"
+      : c.next_poll <= now
+        ? c.active
+          ? "Опрос"
+          : "Ожидание"
+        : duration(Math.ceil(c.next_poll - now));
+  remaining.title = stamp(c.next_poll);
+}
 function render() {
   if (!state) return;
   let { channels, settings, probes: sites } = state;
@@ -322,17 +420,26 @@ function render() {
       .join("");
   }
   const opened = page === 2 && !!id;
+  const tabular = $("layout").value === "table";
+  const showTable = page === 0 && tabular;
+  $("tiles").hidden = page !== 0 || tabular;
+  if ($("tiles").hidden && $("tiles").childElementCount)
+    $("tiles").replaceChildren();
+  $("monitorTable").hidden = !showTable;
+  if (!showTable && $("monitorRows").childElementCount)
+    $("monitorRows").replaceChildren();
+  $("refreshHeader").hidden = !admin;
   $("overview").hidden = opened;
   $("detail").hidden = !opened;
   if (opened) {
-    $("tiles").replaceChildren();
     return detail(id);
   }
   $("detail").replaceChildren();
   delete $("detail").dataset.id;
   $("filters").hidden = page === 1 || page === 3;
   $("counts").hidden = page !== 0;
-  $("cols").hidden = $("full").hidden = page !== 0;
+  $("layout").hidden = $("full").hidden = page !== 0;
+  $("cols").hidden = page !== 0 || tabular;
   $("counts").innerHTML = [
     ["Каналы", channels.length],
     ...["ONLINE", "OFFLINE", "WARNING"].map((s) => [
@@ -371,7 +478,7 @@ function render() {
   );
   $("actions").innerHTML = "";
   let html = "";
-  if (page !== 0) $("tiles").replaceChildren();
+
   $("polling").hidden = page !== 0;
   if (page === 0) {
     const active = channels.filter((c) => c.active && probes[c.probe].online);
@@ -396,21 +503,26 @@ function render() {
         activity;
     }
     $("tiles").style.setProperty("--cols", $("cols").value);
+    const list = tabular ? $("monitorRows") : $("tiles");
+    const now = state.now + (Date.now() - last) / 1000;
+    $("monitorTable").hidden = !tabular || !rows.length;
     let ids = new Set(rows.map((c) => "t" + c.id));
-    for (let el of [...$("tiles").children]) if (!ids.has(el.id)) el.remove();
+    for (let el of [...list.children]) if (!ids.has(el.id)) el.remove();
     rows.forEach((c, j) => {
       let el = $("t" + c.id);
       if (!el) {
-        el = document.createElement("article");
+        el = document.createElement(tabular ? "tr" : "article");
         el.id = "t" + c.id;
       }
-      if ($("tiles").children[j] !== el)
-        $("tiles").insertBefore(el, $("tiles").children[j] || null);
+      if (list.children[j] !== el)
+        list.insertBefore(el, list.children[j] || null);
       let key = JSON.stringify([
         c.name,
         c.slug,
         c.status,
         c.shot,
+        c.last_frame,
+        probes[c.probe].site,
         c.ip,
         c.port,
         probes[c.probe].name,
@@ -421,56 +533,22 @@ function render() {
         el.dataset.key = key;
         el.className = c.status;
         el.title = c.status + " " + c.error;
-        el.innerHTML =
-          '<a class="open-channel" href="' +
-          channelUrl(c) +
-          '" aria-label="' +
-          esc(c.name) +
-          '"></a><figure>' +
-          (c.status === "ONLINE"
-            ? '<img loading="lazy" alt="Кадр" src="/api/frame/' +
-              c.id +
-              "?v=" +
-              encodeURIComponent(c.shot) +
-              '">'
-            : c.status === "OFFLINE"
-              ? "NO SIGNAL"
-              : esc(c.status)) +
-          "<time>" +
-          clock(c.shot) +
-          '</time></figure><div><i class="dot"></i><b>' +
-          esc(c.name) +
-          "</b><span></span></div><footer><small>" +
-          esc(probes[c.probe].name) +
-          "</small><small>" +
-          c.protocol.toUpperCase() +
-          " · " +
-          c.ip +
-          ":" +
-          c.port +
-          "</small></footer>" +
-          '<em class="poll-label" hidden></em>' +
-          (admin
-            ? '<button type="button" class="tile-refresh" data-action="refresh" data-id="' +
-              c.id +
-              '" aria-label="Обновить кадр — ' +
-              esc(c.name) +
-              '">↻</button>'
-            : "");
+        el.innerHTML = wallItem(c, tabular);
       }
+      updateTimers(el, c, now);
       const reason = pollState(c);
       const polling = c.active && probes[c.probe].online;
       el.classList.toggle("polling", polling);
-      const label = el.querySelector(".poll-label");
+      const label = el.querySelector(".poll-label, .row-state");
       label.hidden = !polling && !c.queued;
       label.textContent = reason;
-      const refresh = el.querySelector(".tile-refresh");
+      const refresh = el.querySelector("[data-action=refresh]");
       if (refresh) {
         refresh.disabled = !!reason;
         refresh.title = reason || "Обновить кадр и данные";
       }
-      el.querySelector("span").textContent =
-        Number(c.rate).toFixed(2) + " Мбит/с";
+      el.querySelector(".rate").textContent =
+        Number(c.rate).toFixed(2) + (tabular ? "" : " Мбит/с");
     });
     if (!rows.length)
       html =

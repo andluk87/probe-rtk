@@ -358,6 +358,88 @@
           font-size: 10px;
         }
       }
+      article .timers {
+        display: flex;
+        justify-content: space-between;
+        gap: 6px;
+        flex-wrap: wrap;
+        border-top: 1px solid var(--line);
+        padding: 8px 10px;
+        background: #0d1520;
+      }
+      .timers small {
+        display: grid;
+        gap: 3px;
+      }
+      .timers small:last-child {
+        text-align: right;
+      }
+      .age,
+      .remaining,
+      .rate {
+        font-variant-numeric: tabular-nums;
+      }
+      .age,
+      .remaining {
+        font: 600 13px monospace;
+        color: #e3edf8;
+      }
+      .remaining {
+        color: var(--a);
+      }
+      @container (max-width:205px) {
+        article .timers small {
+          width: 100%;
+          display: flex;
+          justify-content: space-between;
+          align-items: center;
+          font-size: 10px;
+        }
+        article .timers time {
+          font-size: 11px;
+        }
+      }
+      @container (max-width: 165px) {
+        article .timers small {
+          display: grid;
+          text-align: left;
+          white-space: normal;
+          overflow-wrap: anywhere;
+        }
+        article .timers {
+          padding: 6px;
+        }
+      }
+      #monitorTable {
+        overflow-x: auto;
+      }
+      #monitorTable table {
+        margin: 0;
+      }
+      #monitorTable td {
+        padding: 6px 10px;
+      }
+      #monitorTable figure {
+        width: 96px;
+        font-size: 9px;
+        letter-spacing: 0;
+        border-radius: 4px;
+      }
+      #monitorTable tr.polling {
+        background: #14343c;
+        box-shadow: inset 3px 0 var(--a);
+      }
+      #monitorTable .row-state {
+        color: var(--a);
+        font-size: 12px;
+      }
+      #monitorTable button:disabled {
+        opacity: 0.55;
+        cursor: default;
+      }
+      #monitorTable tbody tr:hover {
+        background-color: #1b2c3c;
+      }
       #content {
         overflow: auto;
       }
@@ -525,15 +607,37 @@
               <option value="rate">Битрейт ↓</option>
             </select>
             <select
-              id="cols"
+              id="layout"
+              aria-label="Вид мультивьюера"
               style="margin-left: auto"
-              aria-label="Колонки"
-            ></select
+            >
+              <option value="grid">▦ Сетка</option>
+              <option value="table">☰ Таблица</option>
+            </select>
+            <select id="cols" aria-label="Колонки"></select
             ><button id="full">⛶ На весь экран</button>
           </div>
           <div id="actions" class="row" style="margin-top: 12px"></div>
           <div id="polling" hidden></div>
           <div id="tiles"></div>
+          <div id="monitorTable" hidden>
+            <table>
+              <thead>
+                <tr>
+                  <th>Кадр</th>
+                  <th>Канал</th>
+                  <th>Пробник</th>
+                  <th>Статус</th>
+                  <th>Мбит/с</th>
+                  <th>Возраст кадра</th>
+                  <th>До опроса</th>
+                  <th>Последний кадр</th>
+                  <th id="refreshHeader">Действие</th>
+                </tr>
+              </thead>
+              <tbody id="monitorRows"></tbody>
+            </table>
+          </div>
           <div id="content"></div>
         </div>
       </main>

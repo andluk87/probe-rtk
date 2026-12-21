@@ -73,11 +73,11 @@ async def test():
         assert not active and not monitor.channels
 
         # A manual request wakes an idle worker without moving future slots.
-        cfg["settings"]["interval"] = 600
+        cfg["settings"]["interval"] = 3600
         attempts.clear()
         await monitor.apply(cfg)
         due = [c.due for c in monitor.channels.values()]
-        assert [round(t - due[0]) for t in due] == [0, 150, 300, 450]
+        assert [round(t - due[0]) for t in due] == [0, 900, 1800, 2700]
         await asyncio.sleep(0.05)
         monitor.request({5: "manual"})
         await asyncio.sleep(0.05)
@@ -85,15 +85,15 @@ async def test():
         await asyncio.sleep(0.05)
         assert attempts == [1001, 1005], attempts
         assert monitor.channels[5].due == due[-1]
-        assert monitor.channels[1].due == due[0] + 600
+        assert monitor.channels[1].due == due[0] + 3600
         assert monitor.channels[5].report()["completed"] == "manual"
         await monitor.apply(dict(cfg, channels=[]))
         await monitor.worker
-        # 100 enabled channels start every six seconds in a 600-second cycle.
+        # 100 enabled channels start every 36 seconds in a 3600-second cycle.
         hundred = [dict(cfg["channels"][0], id=i) for i in range(100)]
         await monitor.apply(dict(cfg, channels=hundred))
         due = [c.due for c in monitor.channels.values()]
-        assert [round(t - due[0]) for t in due] == list(range(0, 600, 6))
+        assert [round(t - due[0]) for t in due] == list(range(0, 3600, 36))
         await monitor.apply(dict(cfg, channels=[]))
         await monitor.worker
     print("Sequential polling, failure isolation, disabled channel, cancellation OK")

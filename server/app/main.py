@@ -124,11 +124,14 @@ async def viewer(b: Login):
     user(b.name, b.password, "Viewer")
 
 
+DEFAULT_INTERVAL = 3600
+
+
 class Settings(BaseModel):
     width: int = Field(320, ge=80, le=1280, multiple_of=2)
     height: int = Field(180, ge=46, le=720, multiple_of=2)
     quality: int = Field(75, ge=1, le=100)
-    interval: int = Field(600, ge=1, le=3600)
+    interval: int = Field(DEFAULT_INTERVAL, ge=1, le=3600)
     timeout: int = Field(3, ge=1, le=120)
     warning: int = Field(30, ge=2, le=7200)
 
@@ -140,11 +143,11 @@ def settings():
 
 def migrate_schedule():
     # Apply the new default to installed channels once, preserving subsequent edits.
-    if q("pragma user_version").fetchone()[0] >= 1:
+    if q("pragma user_version").fetchone()[0] >= 2:
         return
     with db:
         cfg = settings()
-        cfg["interval"] = 600
+        cfg["interval"] = DEFAULT_INTERVAL
         q("insert or replace into settings values(1,?)", (json.dumps(cfg),))
         for row in q("select id,body from channels").fetchall():
             c = json.loads(row["body"])
@@ -152,7 +155,7 @@ def migrate_schedule():
                 c["interval"] = None
                 q("update channels set body=? where id=?", (json.dumps(c), row["id"]))
         q("update probes set revision=revision+1")
-        q("pragma user_version=1")
+        q("pragma user_version=2")
 
 
 migrate_schedule()
@@ -514,6 +517,7 @@ def snapshot():
         c.update(
             slug=links.get(k, k),
             status=status,
+            last_frame=images.get(k, (None,))[0],
             measured=m.get("time"),
             next_poll=m.get("next_poll") if reporting else None,
             queued=k in pending,
@@ -523,7 +527,9 @@ def snapshot():
             error=m.get("error", ""),
         )
         out.append(c)
-    return dict(probes=list(probes.values()), channels=out, settings=settings())
+    return dict(
+        now=now, probes=list(probes.values()), channels=out, settings=settings()
+    )
 
 
 @app.websocket("/wall")
