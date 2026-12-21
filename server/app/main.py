@@ -113,7 +113,7 @@ async def logout(r: Request, res: Response):
 
 @app.post("/api/viewer", dependencies=[Depends(admin)])
 async def viewer(b: Login):
-    if len(b.password) < 12 or b.name.casefold() == "admin":
+    if b.name.casefold() == "admin":
         raise HTTPException(400)
     user(b.name, b.password, "Viewer")
 
@@ -523,12 +523,12 @@ if __name__ == "__main__":
         import getpass
 
         p = (
-            getpass.getpass("New admin password (12+): ")
+            getpass.getpass("New admin password (1-256): ")
             if sys.stdin.isatty()
             else sys.stdin.readline().strip()
         )
-        if not 12 <= len(p) <= 256:
-            sys.exit("12–256 characters")
+        if not 1 <= len(p) <= 256:
+            sys.exit("1–256 characters")
         user("admin", p, "Administrator")
         sys.exit()
     if not (data / "cert.pem").exists():

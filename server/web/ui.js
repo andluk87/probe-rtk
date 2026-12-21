@@ -571,10 +571,10 @@ document.addEventListener("click", async (e) => {
       field("name", "Логин", "", "text", "required") +
         field(
           "password",
-          "Пароль от 12 символов",
+          "Пароль (1–256 символов)",
           "",
           "password",
-          'required minlength="12"',
+          'required minlength="1" maxlength="256"',
         ),
       (b) => api("/api/viewer", b),
     );
