@@ -50,3 +50,4 @@ for i in {1..20}; do
 done
 docker logs --tail 15 iptv-monitor-probe
 exit 1' bash $target"
+python3 tools/update-probe.py --add "$host"
