@@ -5,6 +5,7 @@ from websockets.exceptions import WebSocketException
 from receiver import sample
 from screenshot import decode
 
+HEARTBEAT = 30
 D = Path("data")
 D.mkdir(exist_ok=True)
 cache = D / "config.json"
@@ -84,6 +85,8 @@ class Monitor:
         self.channels = {}
         self.worker = None
         self.wake = asyncio.Event()
+        self.changed = asyncio.Event()
+        self.dirty = {}
         self.pending = {}
         self.active = None
 
@@ -152,6 +155,7 @@ class Monitor:
             if scheduled:
                 mode = "all"
             self.active = i
+            self.changed.set()
             try:
                 await c.poll(mode)
             except Exception as exc:
@@ -173,39 +177,90 @@ class Monitor:
             end = time.monotonic()
             if scheduled and c.due <= end:
                 c.due += (int((end - c.due) / c.interval) + 1) * c.interval
+            self.dirty[i] = None
+            self.changed.set()
             await asyncio.sleep(0)
 
     async def sync(self, ws):
-        sent = {}
-        heartbeat = 0
-        while True:
-            t = time.monotonic()
-            metrics = []
-            size = 0
-            for i, c in self.channels.items():
-                m = c.report()
-                if c.jpeg and c.shot != sent.get(i) and size < 12 * 1024**2:
-                    m["jpeg"] = base64.b64encode(c.jpeg).decode()
-                    sent[i] = c.shot
-                    size += len(m["jpeg"])
-                metrics.append(m)
-            b = dict(
-                active=self.active,
-                metrics=metrics,
-                rev=self.cfg.get("rev", 0),
-                probe=self.cfg.get("id"),
-            )
-            if t - heartbeat >= 5 or not heartbeat:
-                b["heartbeat"] = stats()
-                heartbeat = t
-            await ws.send(json.dumps(b))
-            r = json.loads(await asyncio.wait_for(ws.recv(), 10))
-            self.request(r.get("requests", {}))
-            if "rev" in r:
-                await self.apply(r)
-                sent.clear()
-                continue
-            await asyncio.sleep(max(0.01, 1 + t - time.monotonic()))
+        def envelope():
+            return dict(rev=self.cfg.get("rev", 0), probe=self.cfg.get("id"))
+
+        await ws.send(
+            json.dumps(dict(**envelope(), delta=1, metrics=[], heartbeat=stats()))
+        )
+        control = json.loads(await asyncio.wait_for(ws.recv(), 30))
+        if not control.get("delta"):
+            raise OSError("Update the central server before upgrading the probe")
+        deadline = time.monotonic() + HEARTBEAT
+        incoming = None
+        try:
+            while True:
+                if "delta" in control:
+                    known = control.pop("known", {})
+                    control.pop("delta")
+                    requests = control.pop("requests", {})
+                    if "rev" in control:
+                        await self.apply(control)
+                    self.request(requests)
+                    self.dirty = dict.fromkeys(self.channels)
+                    previous = {}
+                    active = object()
+                    initial = True
+                else:
+                    self.request(control.get("requests", {}))
+                control = {}
+                self.changed.clear()
+                body = envelope()
+                if active != self.active:
+                    active = self.active
+                    body["active"] = active
+                metrics = []
+                size = 0
+                while self.dirty and size < 8 * 1024**2:
+                    i = next(iter(self.dirty))
+                    del self.dirty[i]
+                    c = self.channels[i]
+                    m = c.report()
+                    old = previous.get(i, {})
+                    if (
+                        old.get("next_poll")
+                        and abs(old["next_poll"] - m["next_poll"]) < 0.5
+                    ):
+                        m["next_poll"] = old["next_poll"]
+                    diff = {k: v for k, v in m.items() if k not in old or old[k] != v}
+                    previous[i] = m
+                    if c.jpeg and c.shot != known.get(i):
+                        diff["jpeg"] = base64.b64encode(c.jpeg).decode()
+                        known[i] = c.shot
+                    if diff:
+                        diff["id"] = i
+                        metrics.append(diff)
+                        size += len(diff.get("jpeg", "")) + 512
+                if metrics:
+                    body["metrics"] = metrics
+                if time.monotonic() >= deadline:
+                    body["heartbeat"] = stats()
+                    deadline = time.monotonic() + HEARTBEAT
+                if initial or len(body) > 2:
+                    await ws.send(json.dumps(body, separators=(",", ":")))
+                    initial = False
+                if incoming is None:
+                    incoming = asyncio.create_task(ws.recv())
+                    incoming.add_done_callback(lambda _: self.changed.set())
+                if not self.dirty and not incoming.done():
+                    try:
+                        await asyncio.wait_for(
+                            self.changed.wait(), max(0, deadline - time.monotonic())
+                        )
+                    except TimeoutError:
+                        pass
+                if incoming.done():
+                    control = json.loads(incoming.result())
+                    incoming = None
+        finally:
+            if incoming:
+                incoming.cancel()
+                await asyncio.gather(incoming, return_exceptions=True)
 
 
 def cpu():
@@ -228,7 +283,7 @@ def stats():
     return dict(
         cpu=round(busy, 1),
         ram=round(100 * (1 - mem["MemAvailable"] / mem["MemTotal"]), 1),
-        version="1.3-daily",
+        version="1.4-delta",
         selective=True,
         on_demand=True,
         interfaces=[x[1] for x in socket.if_nameindex()],
@@ -255,7 +310,8 @@ async def main():
                 additional_headers={"Authorization": "Bearer " + token},
                 proxy=None,
                 max_size=16 * 1024**2,
-                compression=None,
+                compression="deflate",
+                ping_interval=30,
             ) as ws:
                 print("Connected", flush=True)
                 await monitor.sync(ws)

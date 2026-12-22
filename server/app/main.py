@@ -42,6 +42,21 @@ health = {}
 live = {}
 images = {}
 connections = {}
+signals = {}
+
+
+def signal(site=None):
+    if site is None:
+        for event in signals.values():
+            event.set()
+    elif site in signals:
+        signals[site].set()
+
+
+def fresh(h):
+    return time.time() - h.get("last", 0) < (75 if h.get("delta") else 15)
+
+
 pending = {}
 
 
@@ -178,6 +193,7 @@ async def update(b: Settings):
     pending.clear()
     invalidate(list(live))
     images.clear()
+    signal()
 
 
 @app.put("/api/prefs")
@@ -346,6 +362,7 @@ async def editprobe(i: str, b: Probe):
             "update probes set name=?,site=?,iface=?,revision=revision+1 where id=?",
             (b.name, b.site, b.iface, i),
         )
+    signal(i)
 
 
 @app.post("/api/probes/{i}/{action}", dependencies=[Depends(admin)])
@@ -368,6 +385,7 @@ async def action(i: str, action: Literal["restart", "rotate", "revoke", "delete"
                 "update probes set token=? where id=?",
                 (digest(token) if token else None, i),
             )
+    signal(i)
     if action != "restart":
         health.pop(i, None)
         if i in connections:
@@ -413,6 +431,8 @@ async def save(items: list[Channel]):
         for i in changed:
             q("update probes set revision=revision+1 where id=?", (i,))
     invalidate(ids)
+    for i in changed:
+        signal(i)
     return ids
 
 
@@ -425,6 +445,7 @@ async def remove(i: str):
         )
         q("delete from channels where id=?", (i,))
     invalidate([i])
+    signal()
 
 
 @app.get("/")
@@ -440,7 +461,7 @@ def queue_refresh(c, mode):
         return "Мониторинг отключён"
     site = c["probe"]
     h = health.get(site, {})
-    if site not in connections or time.time() - h.get("last", 0) >= 15:
+    if site not in connections or not fresh(h):
         return "Пробник не подключён"
     stats = h.get("stats", {})
     if not stats.get("on_demand") or (mode != "all" and not stats.get("selective")):
@@ -448,6 +469,7 @@ def queue_refresh(c, mode):
     if c["id"] in pending:
         return "Канал уже в очереди"
     pending[c["id"]] = mode + ":" + uid()
+    signal(site)
 
 
 @app.post("/api/channels/{i}/refresh", dependencies=[Depends(admin)])
@@ -490,9 +512,7 @@ async def ready(r: Request):
         raise HTTPException(401)
     h = health.get(row["id"], {})
     return dict(
-        ready=row["id"] in connections
-        and time.time() - h.get("last", 0) < 15
-        and h.get("ack") == row["revision"],
+        ready=row["id"] in connections and fresh(h) and h.get("ack") == row["revision"],
         rev=row["revision"],
     )
 
@@ -508,73 +528,136 @@ async def agent(ws: WebSocket):
     if i in connections:
         await connections[i].close(4002)
     connections[i] = ws
+    event = signals[i] = asyncio.Event()
+    incoming = None
+    delivered = {}
+    revision = None
+    first = True
+    delta = False
+    h = health.setdefault(i, {})
     try:
-        while True:
-            b = await asyncio.wait_for(ws.receive_json(), 12)
-            if connections.get(i) != ws:
+        # Keep a single receive outstanding. Local edits and manual requests
+        # can wake this loop independently of inbound traffic.
+        while connections.get(i) is ws:
+            if incoming is None:
+                incoming = asyncio.create_task(
+                    asyncio.wait_for(ws.receive_json(), 75 if delta else 12)
+                )
+                incoming.add_done_callback(lambda _: event.set())
+            await event.wait()
+            event.clear()
+            if connections.get(i) is not ws:
                 break
+            b = None
+            if incoming.done():
+                b = incoming.result()
+                incoming = None
+                if first:
+                    delta = b.get("delta") == 1
+                    h["delta"] = delta
+                if "heartbeat" in b:
+                    h.update(last=time.time(), ip=ws.client.host, stats=b["heartbeat"])
+                h["ack"] = b.get("rev", 0)
+            elif first or not delta:
+                continue
             p = getprobe(i)
             if p["token"] != token:
                 break
-            h = health.setdefault(i, {})
-            if "heartbeat" in b:
-                h.update(last=time.time(), ip=ws.client.host, stats=b["heartbeat"])
-            h["ack"] = b.get("rev", 0)
-            if b.get("probe") != i or h["ack"] != p["revision"]:
-                await ws.send_json(
-                    dict(
-                        rev=p["revision"],
-                        id=i,
-                        restart=p["restart"],
-                        iface=p["iface"],
-                        settings=settings(),
-                        channels=channels(i),
-                    )
-                )
-                continue
-            allowed = {x[0] for x in q("select id from channels where probe=?", (i,))}
-            h["active"] = b.get("active") if b.get("active") in allowed else None
-            for m in b["metrics"]:
-                k = m["id"]
-                if k not in allowed:
-                    continue
-                if "jpeg" in m:
-                    raw = base64.b64decode(m.pop("jpeg"), validate=True)
-                    if raw.startswith(b"\xff\xd8") and len(raw) <= 1500000:
-                        images[k] = (m["shot"], raw)
-                if m.get("status") not in {"UNKNOWN", "ONLINE", "OFFLINE", "WARNING"}:
-                    raise ValueError()
-                if not isinstance(m.get("rate"), (int, float)) or not math.isfinite(
-                    m["rate"]
-                ):
-                    raise ValueError()
-                if m.get("shot") is not None and not isinstance(
-                    m["shot"], (int, float)
-                ):
-                    raise ValueError()
-                if k in pending and m.get("completed") == pending[k]:
-                    del pending[k]
-                live[k] = dict(
-                    next_poll=m.get("next_poll"),
-                    status=m["status"],
-                    rate=m["rate"],
-                    shot=m.get("shot"),
-                    time=m.get("time"),
-                    status_time=m.get("status_time", m.get("time")),
-                    rate_time=m.get("rate_time", m.get("time")),
-                    error=str(m.get("error", ""))[:300],
-                )
-            await ws.send_json(
-                {
-                    "ok": True,
-                    "requests": {k: v for k, v in pending.items() if k in allowed},
+            current = p["revision"]
+            changed = revision != current
+            if changed:
+                revision = current
+                allowed = {
+                    x[0] for x in q("select id from channels where probe=?", (i,))
                 }
-            )
+                delivered.clear()
+            matches = b is not None and b.get("probe") == i and h.get("ack") == current
+            reply = {}
+            if delta and (first or changed):
+                reply["delta"] = 1
+                reply["known"] = {k: images[k][0] for k in allowed if k in images}
+            if not matches and (changed or not delta):
+                reply.update(
+                    rev=current,
+                    id=i,
+                    restart=p["restart"],
+                    iface=p["iface"],
+                    settings=settings(),
+                    channels=channels(i),
+                )
+            first = False
+            if matches:
+                if "active" in b or not delta:
+                    h["active"] = (
+                        b.get("active") if b.get("active") in allowed else None
+                    )
+                for m in b.get("metrics", []):
+                    k = m["id"]
+                    if k not in allowed:
+                        continue
+                    if delta and k in live:
+                        m = {**live[k], **m}
+                    if "jpeg" in m:
+                        raw = base64.b64decode(m.pop("jpeg"), validate=True)
+                        if raw.startswith(b"\xff\xd8") and len(raw) <= 1500000:
+                            images[k] = (m["shot"], raw)
+                    if m.get("status") not in {
+                        "UNKNOWN",
+                        "ONLINE",
+                        "OFFLINE",
+                        "WARNING",
+                    }:
+                        raise ValueError()
+                    if not isinstance(m.get("rate"), (int, float)) or not math.isfinite(
+                        m["rate"]
+                    ):
+                        raise ValueError()
+                    if m.get("shot") is not None and not isinstance(
+                        m["shot"], (int, float)
+                    ):
+                        raise ValueError()
+                    if k in pending and m.get("completed") == pending[k]:
+                        del pending[k]
+                        delivered.pop(k, None)
+                    live[k] = dict(
+                        next_poll=m.get("next_poll"),
+                        status=m["status"],
+                        rate=m["rate"],
+                        shot=m.get("shot"),
+                        time=m.get("time"),
+                        status_time=m.get("status_time", m.get("time")),
+                        rate_time=m.get("rate_time", m.get("time")),
+                        error=str(m.get("error", ""))[:300],
+                    )
+            if delta or matches:
+                requests = {
+                    k: v
+                    for k, v in pending.items()
+                    if k in allowed and delivered.get(k) != v
+                }
+                if not delta:
+                    reply.update(ok=True, requests=requests)
+                elif requests:
+                    reply["requests"] = requests
+                    delivered.update(requests)
+            if reply:
+                await ws.send_json(reply)
     except (WebSocketDisconnect, TimeoutError, ValueError, KeyError, RuntimeError):
         pass
     finally:
-        if connections.get(i) == ws:
+        if incoming:
+            incoming.cancel()
+            await asyncio.gather(incoming, return_exceptions=True)
+        if signals.get(i) is event:
+            signals.pop(i, None)
+        if connections.get(i) is ws:
             connections.pop(i)
+            h["last"] = 0
+            h["active"] = None
+            try:
+                await ws.close()
+            except (RuntimeError, WebSocketDisconnect):
+                pass
 
 
 def snapshot():
@@ -585,7 +668,7 @@ def snapshot():
     ):
         i = row["id"]
         h = health.get(i, {})
-        probes[i] = dict(**row, **h, online=now - h.get("last", 0) < 15)
+        probes[i] = dict(**row, **h, online=fresh(h))
     links = dict(q("select channel,slug from channel_links"))
     out = []
     for c in channels():
