@@ -927,7 +927,9 @@ function render() {
           esc(s.version) + " · " + esc(p.ack ?? 0) + "/" + p.revision,
           ...(admin ? [deployment(p)] : []),
           admin
-            ? btn("probe", "Правка", p.id) +
+            ? btn("playlist-url", "Загрузить по ссылке", p.id) +
+              btn("playlist-clear", "Очистить плейлист", p.id) +
+              btn("probe", "Правка", p.id) +
               btn("restart", "Перезапуск", p.id) +
               btn("rotate", "Новый токен", p.id) +
               btn("revoke", "Отозвать", p.id) +
@@ -940,7 +942,11 @@ function render() {
     $("actions").innerHTML =
       (admin
         ? btn("channel", "+ Канал", "", "primary") +
-          btn("import", "Импорт XSPF / M3U / CSV")
+          btn("import", "Импорт XSPF / M3U / CSV") +
+          btn("playlist-url", "Загрузить по ссылке") +
+          ($("probe").value
+            ? btn("playlist-clear", "Очистить плейлист", $("probe").value)
+            : "")
         : "") + '<a class="link" href="/api/export">↓ CSV</a>';
     html = table(
       [
@@ -1005,10 +1011,11 @@ function modal(title, body, submit) {
     (submit ? '<button class="primary">Сохранить</button>' : "") +
     btn("close", "Закрыть") +
     "</div>";
-  f.onsubmit = async (e) => {
+  const handler = (f.onsubmit = async (e) => {
     e.preventDefault();
     try {
       let result = await submit(Object.fromEntries(new FormData(f)));
+      if (result?.keepOpen || f.onsubmit !== handler) return;
       $("dialog").close();
       if (result?.started) notify("Установка запущена");
       else if (result?.token) token(result.token);
@@ -1016,9 +1023,9 @@ function modal(title, body, submit) {
         notify("Добавлено каналов — " + result.imported);
       else notify("Сохранено");
     } catch (err) {
-      $("err").textContent = err.message;
+      if (f.onsubmit === handler) $("err").textContent = err.message;
     }
-  };
+  });
   $("dialog").showModal();
 }
 function token(t) {
@@ -1263,6 +1270,88 @@ document.addEventListener("click", async (e) => {
         ),
       (b) => api("/api/viewer", b),
     );
+  if (a === "playlist-clear") {
+    const count = state.channels.filter((x) => x.probe === i).length;
+    if (
+      !confirm(
+        `Очистить плейлист «${p.name} · ${p.site}»? Будут удалены все каналы (${count}), включая скрытые фильтрами и добавленные вручную. Пробник останется подключён.`,
+      )
+    )
+      return;
+    try {
+      const result = await api(
+        "/api/playlists/" + i + "?revision=" + p.revision,
+        undefined,
+        "DELETE",
+      );
+      notify("Удалено каналов — " + result.deleted);
+    } catch (error) {
+      notify(error.message);
+    }
+    return;
+  }
+  if (a === "playlist-url") {
+    if (!choices.length) return notify("Сначала добавьте пробник");
+    modal(
+      "Загрузка плейлиста по ссылке",
+      select(
+        "probe",
+        "Пробник",
+        i ? [[i, p.name + " · " + p.site]] : choices,
+        i || $("probe").value,
+      ) +
+        select(
+          "mode",
+          "Режим",
+          [
+            ["add", "Добавить каналы"],
+            ["replace", "Заменить все каналы"],
+          ],
+          "add",
+        ) +
+        '<label class="wide">Прямая ссылка HTTP или HTTPS<input required type="url" autocomplete="off" name="url" placeholder="https://example.org/list.m3u"></label><small class="wide">Центральный сервер загрузит файл один раз. Поддерживаются XSPF, M3U и CSV с потоками UDP/RTP. Перед сохранением вы увидите состав плейлиста.</small>',
+      async (b) => {
+        const site = probes[b.probe],
+          replace = b.mode === "replace";
+        if (!site) throw new Error("Выберите пробник");
+        const count = state.channels.filter((x) => x.probe === site.id).length;
+        const path = "/api/playlists/" + site.id;
+        button.disabled = true;
+        button.textContent = "Загрузка…";
+        try {
+          const entries = await api(path + "/preview", { url: b.url.trim() });
+          if (!button.isConnected || !$("dialog").open)
+            return { keepOpen: true };
+          const sample =
+            entries
+              .slice(0, 6)
+              .map((x) => x.name)
+              .join("\n") + (entries.length > 6 ? "\n…" : "");
+          const question = replace
+            ? `Удалить все текущие каналы (${count}), включая добавленные вручную, и заменить их новым списком?`
+            : "Добавить каналы к текущему списку?";
+          if (
+            !confirm(
+              `${site.name} · ${site.site}\nКаналов в файле — ${entries.length}\n${sample}\n\n${question}`,
+            )
+          )
+            return { keepOpen: true };
+          button.textContent = "Сохранение…";
+          const ids = await api(path, {
+            entries,
+            replace_revision: replace ? site.revision : null,
+          });
+          return { imported: ids.length };
+        } finally {
+          button.disabled = false;
+          button.textContent = "Проверить плейлист";
+        }
+      },
+    );
+    const button = $("edit").querySelector("button.primary");
+    button.textContent = "Проверить плейлист";
+    return;
+  }
   if (a === "import")
     modal(
       "Массовое добавление",

@@ -487,9 +487,26 @@ class Channel(BaseModel):
 
 @app.post("/api/channels", dependencies=[Depends(admin)])
 async def save(items: list[Channel]):
+    return store_channels(items)
+
+
+def erase_playlist(i, revision):
+    if getprobe(i)["revision"] != revision:
+        raise HTTPException(
+            409, "Список каналов изменился. Проверьте его и повторите действие"
+        )
+    removed = [r[0] for r in q("select id from channels where probe=?", (i,))]
+    q("delete from channels where probe=?", (i,))
+    return removed
+
+
+def store_channels(items, replace=None, revision=None):
     changed = set()
     ids = []
     with db:
+        removed = erase_playlist(replace, revision) if replace else []
+        if replace:
+            changed.add(replace)
         for c in items:
             probe = getprobe(c.probe)
             changed.add(c.probe)
@@ -508,7 +525,7 @@ async def save(items: list[Channel]):
             )
         for i in changed:
             q("update probes set revision=revision+1 where id=?", (i,))
-    invalidate(ids)
+    invalidate(removed + ids)
     for i in changed:
         signal(i)
     return ids
@@ -874,6 +891,10 @@ def m3u_tracks(text):
 
 @app.post("/api/import", dependencies=[Depends(admin)])
 async def bulk(b: Import):
+    return await save(parse_import(b))
+
+
+def parse_import(b: Import):
     import csv, io
     from urllib.parse import urlsplit
 
@@ -910,7 +931,49 @@ async def bulk(b: Import):
         raise HTTPException(
             422, "Проверьте запись №" + str(len(entries) + 1) + " и выбор пробника"
         )
-    return await save(entries)
+    return entries
+
+
+class PlaylistLink(BaseModel):
+    url: str = Field(min_length=1, max_length=8192)
+
+
+@app.post("/api/playlists/{i}/preview", dependencies=[Depends(admin)])
+async def preview_playlist(i: str, b: PlaylistLink):
+    from .playlist_url import fetch
+
+    getprobe(i)
+    try:
+        text = await asyncio.wait_for(asyncio.to_thread(fetch, b.url.strip()), 30)
+    except TimeoutError:
+        raise HTTPException(504, "Истекло время загрузки плейлиста")
+    return parse_import(Import(probe=i, text=text))
+
+
+class PlaylistApply(BaseModel):
+    entries: list[Channel] = Field(min_length=1)
+    replace_revision: int | None = None
+
+
+@app.post("/api/playlists/{i}", dependencies=[Depends(admin)])
+async def apply_playlist(i: str, b: PlaylistApply):
+    getprobe(i)
+    for channel in b.entries:
+        channel.id = ""
+        channel.probe = i
+    return store_channels(
+        b.entries, i if b.replace_revision is not None else None, b.replace_revision
+    )
+
+
+@app.delete("/api/playlists/{i}", dependencies=[Depends(admin)])
+async def clear_playlist(i: str, revision: int):
+    with db:
+        removed = erase_playlist(i, revision)
+        q("update probes set revision=revision+1 where id=?", (i,))
+    invalidate(removed)
+    signal(i)
+    return {"deleted": len(removed)}
 
 
 if __name__ == "__main__":
