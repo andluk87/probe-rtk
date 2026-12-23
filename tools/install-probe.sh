@@ -26,23 +26,7 @@ echo "Подключение к $host"
 ssh -M -S "$sock" -o ControlPersist=no -fNT "$host"
 remote() { ssh -S "$sock" "$@"; }
 echo "Проверка прав, архитектуры и программ на $host"
-remote "$host" "set -- $machine;"'set -eu
-test "$(id -u)" = 0 || { echo "Нужен вход под root" >&2; exit 1; }
-test "$(uname -m)" = "$1" || { echo "Архитектура $(uname -m), образ для $1" >&2; exit 1; }
-missing=""
-for cmd in docker curl gzip bash python3 install; do
-  command -v "$cmd" >/dev/null || missing="$missing $cmd"
-done
-if test -n "$missing"; then
-  echo "На пробнике отсутствуют команды:$missing" >&2
-  exit 1
-fi
-docker info >/dev/null || { echo "Docker недоступен. Проверьте systemctl status docker" >&2; exit 1; }
-if test -e /opt/iptv-monitor/server || test -e /opt/iptv-monitor/probe/data/token.txt || docker inspect iptv-monitor-probe >/dev/null 2>&1 || docker inspect iptv-site-probe-1 >/dev/null 2>&1; then
-  echo "Обнаружена существующая установка. Проверьте адрес хоста."
-  exit 1
-fi
-install -d -m 700 /opt/iptv-monitor/probe/data'
+remote "$host" "sh -s -- $machine" < tools/prepare-probe.sh
 echo "Передача сертификата и проверка HTTPS"
 scp -o "ControlPath=$sock" "$cert" "$host:$dir/data/cert.pem"
 printf -v target '%q' "$url"
@@ -52,6 +36,9 @@ if ! remote "$host" "docker image inspect '$id' >/dev/null 2>&1"; then
   echo "Передача сжатого образа"
   docker save "$image" | gzip -1 | remote "$host" 'gzip -dc | docker load'
 fi
+echo "Проверка запуска образа пробника"
+remote "$host" "docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges:true $id python -c 'import agent, threading; threading.Thread().start()'" ||
+  { echo "Образ не запускается. Проверьте версию Docker и libseccomp на пробнике." >&2; exit 1; }
 remote -t "$host" "bash -c 'set -eu
 cd $dir
 umask 077
