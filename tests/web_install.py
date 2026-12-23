@@ -31,6 +31,8 @@ fi
 echo "$@" >> args
 case "${@: -1}" in
 'uname -m') uname -m ;;
+*'python - --check'*) cat > checked; echo legacy ;;
+*'cat > probe_start.py.tmp'*) cat > launcher ;;
 'sh -s -- '*) grep -q 'Debian' ;;
 *'docker image inspect'*) echo missing ;;
 *'def local_id('*|*'probe.tar.gz.part'*) export REMOTE=1; cmd="${@: -1}"; exec sh -c "${cmd//\/opt\/iptv-monitor/$PWD/site}" ;;
@@ -146,6 +148,12 @@ esac
         assert len(launches) == 2 and all(
             "sha256:" + str(2).zfill(64) in line for line in launches
         ), launches
+        assert (
+            (root / "launcher").read_bytes()
+            == (root / "checked").read_bytes()
+            == (ROOT / "tools/probe_start.py").read_bytes()
+        )
+        assert "/probe_start.py:ro" in launches[-1]
         token = (root / "received").read_text().strip()
         assert len(token) > 30
         assert app.q("select token from probes").fetchone()[0] == app.digest(token)

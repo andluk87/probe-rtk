@@ -25,10 +25,10 @@ DIR = "/opt/iptv-monitor/probe"
 
 
 def provision(db, ip, password, progress, log, previous):
-    def run(*cmd, private=False):
+    def run(*cmd, private=False, data=b""):
         with diagnostic_pipe(log) as diagnostics:
             result = sp.run(
-                cmd, stdin=sp.DEVNULL, stdout=sp.PIPE, stderr=diagnostics, timeout=120
+                cmd, input=data, stdout=sp.PIPE, stderr=diagnostics, timeout=120
             )
         output = result.stdout.decode(errors="replace").strip()
         if output and not private:
@@ -212,10 +212,25 @@ fi""",
         progress(50, "Проверка наличия образа на площадке")
         image = send_image(ssh, image, progress, log)
         progress(82, "Проверка запуска контейнера")
-        execute(
+        launcher = (ROOT / "tools/probe_start.py").read_bytes()
+        mode = run(
             *ssh,
-            f"""docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges:true {image} python -c 'import agent, threading; threading.Thread().start()'""",
+            f"docker run --rm -i --network none --cap-drop ALL --security-opt no-new-privileges:true {image} python - --check",
+            data=launcher,
         )
+        launch = image
+        if mode == "legacy":
+            progress(
+                85, "Проверка потока пройдена в режиме совместимости со старым ядром"
+            )
+            execute(
+                *ssh,
+                f"cd {DIR} && umask 022 && cat > probe_start.py.tmp && mv probe_start.py.tmp probe_start.py",
+                data=launcher,
+            )
+            launch = f"-v {DIR}/probe_start.py:/probe_start.py:ro {image} python -u /probe_start.py"
+        elif mode != "native":
+            raise RuntimeError("Пробник не подтвердил запуск потока")
     progress(88, "Регистрация и настройка токена")
     token = None if reuse else secrets.token_urlsafe(32)
     if token:
@@ -249,7 +264,7 @@ fi""",
         if exists:
             start = f"docker restart {NAME}"
         else:
-            start = f"docker run -d --name {NAME} --restart unless-stopped --network host --cap-drop ALL --security-opt no-new-privileges:true -v {DIR}/data:/app/data -e PROBE_TOKEN_FILE=/app/data/token.txt -e SERVER_URL={url} {image}"
+            start = f"docker run -d --name {NAME} --restart unless-stopped --network host --cap-drop ALL --security-opt no-new-privileges:true -v {DIR}/data:/app/data -e PROBE_TOKEN_FILE=/app/data/token.txt -e SERVER_URL={url} {launch}"
         log("+ " + start)
         write = "set -C; cat > data/token.txt; set +C" if token else ""
         execute(
