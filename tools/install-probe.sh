@@ -23,7 +23,7 @@ cleanup() {
 }
 trap cleanup EXIT
 echo "Подключение к $host"
-ssh -M -S "$sock" -o ControlPersist=no -fNT "$host"
+ssh -oServerAliveInterval=20 -oServerAliveCountMax=3 -M -S "$sock" -o ControlPersist=no -fNT "$host"
 remote() { ssh -S "$sock" "$@"; }
 echo "Проверка прав, архитектуры и программ на $host"
 remote "$host" "sh -s -- $machine" < tools/prepare-probe.sh
@@ -34,7 +34,7 @@ remote "$host" "curl -sS --connect-timeout 8 --max-time 15 --cacert $dir/data/ce
 id=$(docker image inspect -f '{{.Id}}' "$image")
 if ! remote "$host" "docker image inspect '$id' >/dev/null 2>&1"; then
   echo "Передача сжатого образа"
-  docker save "$image" | gzip -1 | remote "$host" 'gzip -dc | docker load'
+  python3 tools/image_transfer.py "$id" ssh -T -S "$sock" -oControlMaster=auto -oControlPersist=90 -oConnectTimeout=12 -oServerAliveInterval=20 -oServerAliveCountMax=3 "$host"
 fi
 echo "Проверка запуска образа пробника"
 remote "$host" "docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges:true $id python -c 'import agent, threading; threading.Thread().start()'" ||

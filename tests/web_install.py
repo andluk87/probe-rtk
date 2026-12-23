@@ -27,13 +27,13 @@ if [ -f simulate ]; then
   printf '%s' "$last" | sed "s|/opt/iptv-monitor|$PWD/site|g;s|/etc/os-release|$PWD/release|g;s|^userid=.*|userid=0|" | sh
 fi
 """)
-    (root / "ssh").write_text("""#!/bin/bash
+    (root / "ssh").write_text(r"""#!/bin/bash
 echo "$@" >> args
 case "${@: -1}" in
 'uname -m') uname -m ;;
 'sh -s -- '*) grep -q 'Debian' ;;
 *'docker image inspect'*) echo missing ;;
-*'docker load'*) gzip -dc > transferred ;;
+*'image_receiver'*|*'probe.tar.gz.part'*) cmd="${@: -1}"; exec sh -c "${cmd//\/opt\/iptv-monitor/$PWD/site}" ;;
 *'sha256sum'*)
   tr -d '[:space:]' < received | sha256sum | cut -d' ' -f1
   echo 'mount=/opt/iptv-monitor/probe/data' ;;
@@ -45,7 +45,8 @@ esac
 """)
     (root / "docker").write_text("""#!/bin/sh
 case "$1" in
-image) printf 'sha256:%064d' 1 ;;
+image) if [ "$3" = "-f" ]; then printf 'sha256:%064d' 1; else test -f transferred; fi ;;
+load) gzip -dc "$3" > transferred ;;
 save) echo test-archive ;;
 build) exit 0 ;;
 *) exit 1 ;;

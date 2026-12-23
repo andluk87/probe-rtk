@@ -12,7 +12,7 @@ import socket
 import sqlite3
 import subprocess as sp
 import sys
-import tempfile
+from image_transfer import send_image
 import threading
 import time
 
@@ -22,45 +22,6 @@ STATE = ROOT / "state"
 IMAGE = "iptv-monitor-probe:latest"
 NAME = "iptv-monitor-probe"
 DIR = "/opt/iptv-monitor/probe"
-
-
-def send_image(ssh, progress, log):
-    log("+ docker save " + IMAGE + " | gzip -1")
-    with tempfile.TemporaryFile() as archive, diagnostic_pipe(log) as diagnostics:
-        with sp.Popen(
-            ["docker", "save", IMAGE], stderr=diagnostics, stdout=sp.PIPE
-        ) as source:
-            sp.run(
-                ["gzip", "-1"],
-                stdin=source.stdout,
-                stdout=archive,
-                stderr=diagnostics,
-                check=True,
-            )
-            if source.wait():
-                raise RuntimeError("Не удалось сохранить образ")
-        size = archive.tell()
-        archive.seek(0)
-        log("+ gzip -dc | docker load")
-        with sp.Popen(
-            [*ssh, "set -e; gzip -dc | docker load"],
-            stdin=sp.PIPE,
-            stdout=diagnostics,
-            stderr=diagnostics,
-        ) as target:
-            last = -1
-            while True:
-                block = archive.read(256 * 1024)
-                if not block:
-                    break
-                target.stdin.write(block)
-                pct = archive.tell() * 100 // size
-                if pct != last:
-                    progress(50 + pct * 30 // 100, f"Передача образа · {pct}%")
-                    last = pct
-            target.stdin.close()
-            if target.wait():
-                raise RuntimeError("Не удалось загрузить образ в Docker")
 
 
 def provision(db, ip, password, progress, log, previous):
@@ -251,7 +212,7 @@ fi""",
         progress(50, "Проверка наличия образа на площадке")
         if run(*ssh, f"docker image inspect {image} >/dev/null 2>&1 || echo missing"):
             progress(50, "Сжатие образа на центре")
-            send_image(ssh, progress, log)
+            send_image(ssh, image, progress, log)
         progress(82, "Проверка запуска контейнера")
         execute(
             *ssh,
