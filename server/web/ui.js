@@ -526,16 +526,76 @@ function progressBar(label, value, max = 100, error = false) {
   );
 }
 let queuePeak = 0;
+function showJobLog(kind, subject) {
+  const install = kind === "install";
+  const name = install ? subject : probes[subject]?.name || subject;
+  modal(
+    (install ? "Журнал установки · " : "Журнал обновления · ") + esc(name),
+    '<small class="wide" id="logInfo">Загрузка…</small><pre class="wide" id="jobLog" tabindex="0"></pre>' +
+      '<div class="row"><label><input id="followLog" type="checkbox" checked> Автопрокрутка</label>' +
+      (install ? btn("retry-install", "Повторить установку", subject) : "") +
+      "</div>",
+  );
+  const box = $("jobLog"),
+    info = $("logInfo"),
+    follow = $("followLog");
+  const retry = $("edit").querySelector('[data-action="retry-install"]');
+  if (retry) retry.hidden = true;
+  let cursor = 0;
+  async function poll() {
+    if (!box.isConnected || !$("dialog").open) return;
+    const job = install
+      ? state.updates?.installs?.find((x) => x.ip === subject)
+      : state.updates?.jobs?.[subject];
+    if (retry) retry.hidden = job?.phase !== "error";
+    try {
+      const lines = await api(
+        "/api/joblog/" +
+          kind +
+          "/" +
+          encodeURIComponent(subject) +
+          "?after=" +
+          cursor,
+      );
+      for (const row of lines) {
+        box.append(
+          document.createTextNode(stamp(row.stamp) + "  " + row.line + "\n"),
+        );
+        cursor = row.seq;
+        if (box.childNodes.length > 500) box.firstChild.remove();
+      }
+      if (lines.length && follow.checked) box.scrollTop = box.scrollHeight;
+      info.textContent =
+        (job?.message || "Журнал") +
+        " · " +
+        (cursor ? "последние 500 строк" : "ожидание записей");
+    } catch (error) {
+      info.textContent = error.message;
+    }
+    if (box.isConnected && $("dialog").open) setTimeout(poll, 1000);
+  }
+  follow.onchange = () => {
+    if (follow.checked) box.scrollTop = box.scrollHeight;
+  };
+  poll();
+}
 function jobSummary(updates) {
   const installs = updates.installs || [];
   let html = installs
-    .map((j) =>
-      progressBar(
-        j.ip + " · " + j.percent + "% · " + j.message,
-        j.percent,
-        100,
-        j.phase === "error",
-      ),
+    .map(
+      (j) =>
+        "<div>" +
+        progressBar(
+          j.ip + " · " + j.percent + "% · " + j.message,
+          j.percent,
+          100,
+          j.phase === "error",
+        ) +
+        btn("install-log", "Журнал установки", j.ip) +
+        (j.phase === "error"
+          ? btn("retry-install", "Повторить установку", j.ip, "primary")
+          : "") +
+        "</div>",
     )
     .join("");
   const batches = new Map();
@@ -756,6 +816,7 @@ function render() {
     const total = sites.filter(eligible).length;
     function deployment(p) {
       const job = jobs[p.id];
+      const ip = job?.target.match(/^root@([0-9.]+) iptv-monitor-probe$/)?.[1];
       const missing = !targets.includes(job?.target);
       const status = p.revoked
         ? "Токен отозван"
@@ -797,7 +858,10 @@ function render() {
           : "") +
         (job ? "<br><small>" + esc(job.target) + "</small>" : "") +
         (busy(job) ? "" : "<br>" + btn("bind-update", "Настроить SSH", p.id)) +
-        (ready && eligible(p) ? btn("deploy", "Обновить", p.id) : "")
+        (ready && eligible(p) ? btn("deploy", "Обновить", p.id) : "") +
+        "<br>" +
+        btn("update-log", "Журнал обновления", p.id) +
+        (ip ? btn("install-log", "Журнал установки", ip) : "")
       );
     }
     $("actions").innerHTML =
@@ -997,16 +1061,23 @@ document.addEventListener("click", async (e) => {
   let p = probes[i] || {},
     c = state.channels.find((x) => x.id === i) || {},
     choices = state.probes.map((x) => [x.id, x.name + " · " + x.site]);
-  if (a === "install-probe") {
+  if (a === "install-log" || a === "update-log")
+    return showJobLog(a === "install-log" ? "install" : "update", i);
+  if (a === "install-probe" || a === "retry-install") {
+    const retry = a === "retry-install";
+    if ($("dialog").open) $("dialog").close();
     modal(
-      "Установить пробник",
-      '<p class="wide">Новая машина с Debian 10 или новее. Первый ключ хоста SSH принимается автоматически. Проверьте IP перед запуском. На пробнике будет настроен вход по ключу центра.</p>' +
+      retry ? "Повторить установку" : "Установить пробник",
+      (retry
+        ? '<p class="wide">Введите пароль root повторно. Для зарегистрированного пробника служба проверит токен и каталог данных перед перезапуском контейнера.</p>'
+        : '<p class="wide">Новая машина с Debian 10 или новее. Первый ключ хоста SSH принимается автоматически. Проверьте IP перед запуском. На пробнике будет настроен вход по ключу центра.</p>') +
         field(
           "ip",
           "IPv4 пробника",
-          "",
+          retry ? i : "",
           "text",
-          'required autocomplete="off" placeholder="192.168.1.10"',
+          (retry ? "readonly " : "") +
+            'required autocomplete="off" placeholder="192.168.1.10"',
         ) +
         field(
           "password",
@@ -1019,13 +1090,15 @@ document.addEventListener("click", async (e) => {
         const button = $("edit").querySelector("button.primary");
         button.disabled = true;
         try {
-          return await api("/api/install", b);
+          return await api("/api/install", { ...b, retry });
         } finally {
           button.disabled = false;
         }
       },
     );
-    $("edit").querySelector("button.primary").textContent = "Установить";
+    $("edit").querySelector("button.primary").textContent = retry
+      ? "Повторить"
+      : "Установить";
     $("dialog").addEventListener(
       "close",
       () => {

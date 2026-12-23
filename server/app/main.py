@@ -32,6 +32,9 @@ create trigger if not exists remove_channel_link after delete on channels
 begin
     delete from channel_links where channel=old.id;
 end;
+create table if not exists joblog(seq integer primary key autoincrement,kind text,subject text,stamp real,line text);
+create index if not exists joblog_by_subject on joblog(kind,subject,seq);
+create table if not exists install_links(ip text primary key,probe text unique);
 create table if not exists installations(ip text primary key,percent integer,message text,phase text,updated real);
 create table if not exists updater(id integer primary key,beat real,targets text);
 create table if not exists deployments(probe text primary key,target text unique,phase text,message text,updated real,batch text);
@@ -289,11 +292,24 @@ def update_state():
         ready=bool(row and time.time() - row["beat"] < 15),
         installs=[
             dict(x)
-            for x in q("select * from installations order by updated desc limit 5")
+            for x in q(
+                "select * from installations where phase!='done' or ip in (select ip from installations order by updated desc limit 5) order by updated desc"
+            )
         ],
         targets=json.loads(row["targets"]) if row else [],
         jobs={r["probe"]: dict(r) for r in q("select * from deployments")},
     )
+
+
+@app.get("/api/joblog/{kind}/{subject}", dependencies=[Depends(admin)])
+async def joblog(kind: Literal["install", "update"], subject: str, after: int = 0):
+    return [
+        dict(row)
+        for row in q(
+            "select seq,stamp,line from joblog where kind=? and subject=? and seq>? order by seq limit 500",
+            (kind, subject, after),
+        )
+    ]
 
 
 @app.post("/api/install", dependencies=[Depends(admin)])
@@ -326,7 +342,12 @@ async def install_probe(r: Request):
         try:
             writer.write(
                 json.dumps(
-                    dict(ip=str(address), password=password), ensure_ascii=False
+                    dict(
+                        ip=str(address),
+                        password=password,
+                        retry=body.get("retry") is True,
+                    ),
+                    ensure_ascii=False,
                 ).encode()
                 + b"\n"
             )
@@ -435,6 +456,7 @@ async def action(i: str, action: Literal["restart", "rotate", "revoke", "delete"
         elif action == "delete":
             q("delete from channels where probe=?", (i,))
             q("delete from deployments where probe=?", (i,))
+            q("delete from install_links where probe=?", (i,))
             q("delete from probes where id=?", (i,))
         else:
             q(

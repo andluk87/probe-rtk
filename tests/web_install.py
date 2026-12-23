@@ -30,7 +30,11 @@ case "${@: -1}" in
 'sh -s -- '*) grep -q 'Debian' ;;
 *'docker image inspect'*) echo missing ;;
 *'docker load'*) gzip -dc > transferred ;;
-*'data/token.txt'*) cat > received ;;
+*'sha256sum'*)
+  tr -d '[:space:]' < received | sha256sum | cut -d' ' -f1
+  echo 'mount=/opt/iptv-monitor/probe/data' ;;
+*'docker restart'*) echo restarted > restarted ;;
+*'data/token.txt'*) cat > received; cat received; echo 'container error' >&2; exit 1 ;;
 *'cert.pem'*) cat > cert ;;
 *) exit 0 ;;
 esac
@@ -90,8 +94,25 @@ esac
         wait(lambda: phase() == "error")
         assert not app.q("select * from probes").fetchall()
         assert asyncio.run(app.install_probe(Request()))["started"]
+        wait(lambda: phase() == "error")
+        key = app.q("select id from probes").fetchone()[0]
+        retry = Request()
+        retry.payload["retry"] = True
+        saved = (root / "received").read_text()
+        (root / "received").write_text("different")
+        assert asyncio.run(app.install_probe(retry))["started"]
+        wait(lambda: phase() == "error")
+        assert not (root / "restarted").exists()
+        (root / "received").write_text(saved)
+        assert asyncio.run(app.install_probe(retry))["started"]
         wait(lambda: phase() == "done")
+        assert (root / "restarted").exists()
+        assert [x[0] for x in app.q("select id from probes")] == [key]
+        lines = asyncio.run(app.joblog("install", "192.0.2.9"))
+        assert "container error" in [x["line"] for x in lines]
+        assert not asyncio.run(app.joblog("install", "192.0.2.9", lines[-1]["seq"]))
         denied(Request(), 409)
+        denied(retry, 409)
         token = (root / "received").read_text().strip()
         assert len(token) > 30
         assert app.q("select token from probes").fetchone()[0] == app.digest(token)

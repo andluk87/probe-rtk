@@ -108,6 +108,12 @@ esac
         assert asyncio.run(app.enqueue_update(ids[0]))["count"] == 1
         wait(lambda: phases() == ["same", "same", "error"])
         assert (root / "restarts").read_text() == "one\n"
+        first = asyncio.run(app.joblog("update", ids[0]))
+        assert any("Изменены файлы" in x["line"] for x in first)
+        assert not any(
+            "Изменены файлы" in x["line"]
+            for x in asyncio.run(app.joblog("update", ids[1]))
+        )
         print("Web updates OK")
     finally:
         proc.terminate()

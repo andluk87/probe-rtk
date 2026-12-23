@@ -12,6 +12,7 @@ import tempfile
 import time
 import threading
 import web_install
+from joblog import Journal, stream
 
 ROOT = Path(__file__).resolve().parents[1]
 cli = runpy.run_path(str(ROOT / "tools/update-probe.py"))
@@ -28,7 +29,7 @@ def inventory():
         return {}
 
 
-def prepare():
+def prepare(log):
     def git(*args):
         return subprocess.check_output(
             ["git", *args],
@@ -37,7 +38,19 @@ def prepare():
             env=dict(os.environ, GIT_TERMINAL_PROMPT="0"),
         )
 
-    git("fetch", "--quiet", "origin", "refs/heads/main:refs/remotes/origin/main")
+    stream(
+        [
+            "git",
+            "-C",
+            str(ROOT),
+            "fetch",
+            "origin",
+            "refs/heads/main:refs/remotes/origin/main",
+        ],
+        log,
+        timeout=90,
+        env=dict(os.environ, GIT_TERMINAL_PROMPT="0"),
+    ).check_returncode()
     ref = git("rev-parse", "origin/main").decode().strip()
     names = {p.name for p in (ROOT / "probe").glob("*.py")}
     incoming = {
@@ -56,7 +69,7 @@ def prepare():
     return ref[:9], {n: git("show", ref + ":probe/" + n) for n in names}
 
 
-def deploy(pair, token, files):
+def deploy(pair, token, files, log):
     with tempfile.TemporaryDirectory() as tmp:
         base = Path(tmp)
         (base / "probe").mkdir()
@@ -65,7 +78,7 @@ def deploy(pair, token, files):
             (base / "probe" / name).write_bytes(content)
         for name in ("update-probe.py", "probe_remote.py"):
             (base / "tools" / name).write_bytes((ROOT / "tools" / name).read_bytes())
-        proc = subprocess.run(
+        proc = stream(
             [
                 sys.executable,
                 str(base / "tools/update-probe.py"),
@@ -73,19 +86,15 @@ def deploy(pair, token, files):
                 "--container",
                 pair[1],
             ],
+            log,
             env=dict(
                 os.environ,
                 IPTV_EXPECTED_TOKEN_HASH=token,
                 IPTV_SSH_DIR=str(ROOT / "state/ssh"),
             ),
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
             timeout=180,
-            text=True,
-            start_new_session=True,
         )
         out = proc.stdout
-        print(pair[0], out, flush=True)
         if proc.returncode:
             for marker, msg in [
                 ("Токен пробника", "Проверьте привязку SSH и токен"),
@@ -147,17 +156,21 @@ def main():
             (time.time(), key),
         ).rowcount:
             continue
+        log = Journal("update", key, token)
+        log("Начало обновления · " + target)
         try:
             if not token or target not in targets:
                 raise ValueError("Проверьте токен и список SSH")
             if group != batch:
-                version, files = prepare()
+                log("Получение версии из GitHub main")
+                version, files = prepare(log)
                 batch = group
             q(
                 "update deployments set message=? where probe=?",
                 ("Проверка и установка " + version, key),
             )
-            phase, message = deploy(targets[target], token, files)
+            log("Версия " + version + " · сравнение модулей по SSH")
+            phase, message = deploy(targets[target], token, files, log)
             message += " · " + version
         except ValueError as exc:
             phase, message = "error", str(exc)[:120]
@@ -165,10 +178,16 @@ def main():
             print(exc, flush=True)
             phase, message = "error", "Ошибка Git или превышено время ожидания"
             if group != batch:
+                for (other,) in q(
+                    "select probe from deployments where batch=? and phase='queued'",
+                    (group,),
+                ).fetchall():
+                    Journal("update", other)(message)
                 q(
                     "update deployments set phase='error',message=?,updated=? where batch=? and phase='queued'",
                     (message, time.time(), group),
                 )
+        log(message)
         q(
             "update deployments set phase=?,message=?,updated=? where probe=?",
             (phase, message, time.time(), key),

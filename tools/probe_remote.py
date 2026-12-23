@@ -44,6 +44,7 @@ def install(container, files, directory):
     actual = snapshot(container, files, directory)
     if actual != files:
         raise RuntimeError("Ошибка проверки файлов после копирования")
+    log("Контрольные суммы проверены. Перезапуск контейнера.")
     docker("restart", "-t", "5", container)
 
 
@@ -91,6 +92,7 @@ def main():
         raise SystemExit("Неверное имя модуля")
     with tempfile.TemporaryDirectory() as tmp:
         directory = Path(tmp)
+        log("Проверка файлов в контейнере", name)
         current = snapshot(container, modules, directory)
         if req["rollback"]:
             if not backup.exists():
@@ -127,7 +129,9 @@ def main():
             )
             staging.replace(backup)
         try:
+            log("Установка модулей:", ", ".join(delta))
             install(container, delta, directory)
+            log("Ожидание подключения к центру")
             if not connected(container):
                 raise RuntimeError(
                     "Нет подтверждения подключения к центру за 25 секунд"
