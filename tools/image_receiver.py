@@ -9,7 +9,7 @@ import subprocess
 import sys
 
 os.umask(0o077)
-image, expected, length = sys.argv[1:]
+image, expected, length, signature = sys.argv[1:]
 size = int(length)
 folder = Path("/opt/iptv-monitor/probe/.transfer")
 folder.mkdir(exist_ok=True, mode=0o700)
@@ -21,20 +21,11 @@ except BlockingIOError:
     sys.exit(75)
 
 
-def present():
-    return (
-        subprocess.call(
-            ["docker", "image", "inspect", image],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-        == 0
-    )
-
-
+# local_id is supplied by the centre together with this receiver.
 part = folder / "probe.tar.gz.part"
-if present():
-    print("installed", flush=True)
+actual = local_id(image, signature)
+if actual:
+    print("installed " + actual, flush=True)
     sys.exit(0)
 
 
@@ -80,8 +71,18 @@ with part.open("a+b") as dst:
         print("Контрольная сумма архива не совпадает", file=sys.stderr)
         sys.exit(75)
 print("verified", flush=True)
-subprocess.run(["docker", "load", "-i", str(part)], stdout=sys.stderr, check=True)
-if not present():
-    sys.exit("Docker не нашёл ожидаемый ID образа после загрузки")
+loaded = subprocess.check_output(["docker", "load", "-i", str(part)], text=True)
+print(loaded, file=sys.stderr, flush=True)
+candidates = re.findall(r"sha256:[0-9a-f]{64}", loaded)
+actual = local_id(image, signature, candidates)
+if not actual:
+    # Docker 18 may report only the tag, or leave a re-encoded image untagged.
+    candidates = subprocess.check_output(
+        ["docker", "image", "ls", "-q", "--no-trunc", "--filter", "dangling=true"],
+        text=True,
+    ).splitlines()
+    actual = local_id(image, signature, candidates)
+if not actual:
+    sys.exit("После загрузки не совпадают слои или параметры запуска образа")
 part.unlink()
-print("installed", flush=True)
+print("installed " + actual, flush=True)

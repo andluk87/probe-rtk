@@ -15,12 +15,23 @@ with tempfile.TemporaryDirectory() as tmp:
 case "$1" in
 save) echo saved >> saves; cat original ;;
 load) gzip -dc "$3" > loaded ;;
-image) test -f loaded ;;
+image)
+  if [ "$2" = ls ]; then exit 0; fi
+  id=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+  layer=$id
+  if [ -n "$REMOTE" ]; then
+    test -f loaded || exit 1
+    test "$3" = iptv-monitor-probe:latest || exit 1
+    id=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+    if [ -f different ]; then layer=$id; fi
+  fi
+  echo '[{"Os":"linux","Architecture":"amd64","Id":"sha256:'"$id"'","RootFS":{"Layers":["sha256:'"$layer"'"]},"Config":{}}]' ;;
 esac
 """)
     Path("ssh").write_text(r"""#!/bin/bash
 cmd="${1//\/opt\/iptv-monitor\/probe/$PWD}"
-if [ -f drop ]; then
+export REMOTE=1
+if [[ -f drop && "$cmd" == *probe.tar.gz.part* ]]; then
   rm drop
   head -c 1245680 | sh -c "$cmd"
   exit 255
@@ -39,7 +50,10 @@ exec sh -c "$cmd"
         history.append(msg)
 
     def send():
-        transfer.send_image(["ssh"], "sha256:" + "a" * 64, progress, history.append)
+        actual = transfer.send_image(
+            ["ssh"], "sha256:" + "a" * 64, progress, history.append
+        )
+        assert actual == "sha256:" + "b" * 64
         assert Path("loaded").read_bytes() == Path("original").read_bytes()
         assert not part.exists()
         assert Path("saves").read_text() == "saved\n"
@@ -66,3 +80,15 @@ exec sh -c "$cmd"
     send()
     assert any("1048576 из" in m for m in history)
     print("Manual resume and damaged block recovery OK")
+    history.clear()
+    send()
+    assert any("Передача не требуется" in m for m in history)
+    print("Different Docker IDs, compatible local tag reused OK")
+    Path("different").touch()
+    try:
+        send()
+    except RuntimeError as err:
+        assert "Ошибка загрузки" in str(err)
+    else:
+        raise AssertionError("Mismatched layers accepted")
+    print("Different layers rejected OK")

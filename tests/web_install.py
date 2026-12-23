@@ -33,7 +33,7 @@ case "${@: -1}" in
 'uname -m') uname -m ;;
 'sh -s -- '*) grep -q 'Debian' ;;
 *'docker image inspect'*) echo missing ;;
-*'image_receiver'*|*'probe.tar.gz.part'*) cmd="${@: -1}"; exec sh -c "${cmd//\/opt\/iptv-monitor/$PWD/site}" ;;
+*'def local_id('*|*'probe.tar.gz.part'*) export REMOTE=1; cmd="${@: -1}"; exec sh -c "${cmd//\/opt\/iptv-monitor/$PWD/site}" ;;
 *'sha256sum'*)
   tr -d '[:space:]' < received | sha256sum | cut -d' ' -f1
   echo 'mount=/opt/iptv-monitor/probe/data' ;;
@@ -45,7 +45,15 @@ esac
 """)
     (root / "docker").write_text("""#!/bin/sh
 case "$1" in
-image) if [ "$3" = "-f" ]; then printf 'sha256:%064d' 1; else test -f transferred; fi ;;
+image)
+  if [ "$3" = "-f" ]; then printf 'sha256:%064d' 1; exit; fi
+  id=1
+  if [ -n "$REMOTE" ]; then
+    test -f transferred || exit 1
+    test "$3" = iptv-monitor-probe:latest || exit 1
+    id=2
+  fi
+  printf '[{"Os":"linux","Architecture":"amd64","Id":"sha256:%064d","RootFS":{"Layers":["sha256:%064d"]},"Config":{}}]' "$id" 1 ;;
 load) gzip -dc "$3" > transferred ;;
 save) echo test-archive ;;
 build) exit 0 ;;
@@ -130,6 +138,14 @@ esac
         assert not asyncio.run(app.joblog("install", "192.0.2.9", lines[-1]["seq"]))
         denied(Request(), 409)
         denied(retry, 409)
+        launches = [
+            line
+            for line in (root / "args").read_text().splitlines()
+            if "docker run -" in line
+        ]
+        assert len(launches) == 2 and all(
+            "sha256:" + str(2).zfill(64) in line for line in launches
+        ), launches
         token = (root / "received").read_text().strip()
         assert len(token) > 30
         assert app.q("select token from probes").fetchone()[0] == app.digest(token)

@@ -32,10 +32,8 @@ scp -o "ControlPath=$sock" "$cert" "$host:$dir/data/cert.pem"
 printf -v target '%q' "$url"
 remote "$host" "curl -sS --connect-timeout 8 --max-time 15 --cacert $dir/data/cert.pem -o /dev/null $target"
 id=$(docker image inspect -f '{{.Id}}' "$image")
-if ! remote "$host" "docker image inspect '$id' >/dev/null 2>&1"; then
-  echo "Передача сжатого образа"
-  python3 tools/image_transfer.py "$id" ssh -T -S "$sock" -oControlMaster=auto -oControlPersist=90 -oConnectTimeout=12 -oServerAliveInterval=20 -oServerAliveCountMax=3 "$host"
-fi
+id=$(python3 tools/image_transfer.py "$id" ssh -T -S "$sock" -oControlMaster=auto -oControlPersist=90 -oConnectTimeout=12 -oServerAliveInterval=20 -oServerAliveCountMax=3 "$host")
+[[ $id =~ ^sha256:[a-f0-9]{64}$ ]] || { echo "Не удалось определить ID образа пробника" >&2; exit 1; }
 echo "Проверка запуска образа пробника"
 remote "$host" "docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges:true $id python -c 'import agent, threading; threading.Thread().start()'" ||
   { echo "Образ не запускается. Проверьте версию Docker и libseccomp на пробнике." >&2; exit 1; }

@@ -14,6 +14,7 @@ import threading
 import time
 
 from joblog import diagnostic_pipe
+from image_identity import fingerprint, inspect_image
 
 ROOT = Path(__file__).resolve().parents[1]
 CACHE = ROOT / "state/images"
@@ -83,12 +84,17 @@ def matching_prefix(src, manifest):
     return offset
 
 
+def acknowledgement(line):
+    if re.fullmatch(rb"installed sha256:[0-9a-f]{64}", line):
+        return line.split()[1].decode()
+
+
 def attempt(ssh, cmd, src, size, progress, log):
     with diagnostic_pipe(log) as diagnostics, sp.Popen(
         [*ssh, cmd], stdin=sp.PIPE, stdout=sp.PIPE, stderr=diagnostics
     ) as proc:
         header = proc.stdout.readline().strip()
-        installed = header == b"installed"
+        installed = acknowledgement(header)
         if header and not installed:
             try:
                 offset = matching_prefix(src, json.loads(header))
@@ -107,8 +113,8 @@ def attempt(ssh, cmd, src, size, progress, log):
                 nonlocal installed
                 for raw in proc.stdout:
                     line = raw.strip()
-                    if line == b"installed":
-                        installed = True
+                    if line.startswith(b"installed "):
+                        installed = acknowledgement(line)
                     elif line == b"verified":
                         progress(81, "SHA-256 совпадает. Загрузка образа в Docker")
                     elif line.isdigit() and int(line) <= 100:
@@ -140,17 +146,43 @@ def attempt(ssh, cmd, src, size, progress, log):
         raise RuntimeError(
             f"Ошибка загрузки образа (код {code}). Архив сохранён для повтора"
         )
-    return True
+    return installed
 
 
 def send_image(ssh, image, progress, log):
     if not re.fullmatch("sha256:[0-9a-f]{64}", image):
         raise RuntimeError("Некорректный ID образа")
+    info = inspect_image(image)
+    if not info or info.get("Id") != image:
+        raise RuntimeError("На центре не найден запрошенный образ")
+    signature = fingerprint(info)
+    identity = (ROOT / "tools/image_identity.py").read_text()
+    probe = identity + f'\nprint(local_id("{image}","{signature}") or "missing")'
+    with diagnostic_pipe(log) as diagnostics:
+        remote = sp.check_output(
+            [*ssh, "python3 -c " + shlex.quote(probe)],
+            stderr=diagnostics,
+            timeout=60,
+            text=True,
+        ).strip()
+    if re.fullmatch(r"sha256:[a-f0-9]{64}", remote):
+        log(
+            "Слои и параметры запуска совпадают. Передача не требуется · ID пробника "
+            + remote[7:19]
+        )
+        return remote
+    if remote != "missing":
+        raise RuntimeError("Не удалось проверить образ пробника")
+    log("Подходящего образа нет. Подготовка архива")
     archive, digest = archive_for(image, log)
     with archive:
         size = os.fstat(archive.fileno()).st_size
-        receiver = (ROOT / "tools/image_receiver.py").read_text()
-        cmd = "python3 -c " + shlex.quote(receiver) + f" {image} {digest} {size}"
+        receiver = identity + "\n" + (ROOT / "tools/image_receiver.py").read_text()
+        cmd = (
+            "python3 -c "
+            + shlex.quote(receiver)
+            + f" {image} {digest} {size} {signature}"
+        )
         current = 50
 
         def report(value, message):
@@ -159,9 +191,10 @@ def send_image(ssh, image, progress, log):
             progress(value, message)
 
         for number in range(len(DELAYS) + 1):
-            if attempt(ssh, cmd, archive, size, report, log):
-                log("Образ загружен, ID проверен")
-                return
+            remote = attempt(ssh, cmd, archive, size, report, log)
+            if remote:
+                log("Образ загружен и проверен · ID пробника " + remote[7:19])
+                return remote
             if number < len(DELAYS):
                 pause = DELAYS[number]
                 progress(
@@ -177,6 +210,10 @@ def send_image(ssh, image, progress, log):
 if __name__ == "__main__":
 
     def show(message):
-        print(message, flush=True)
+        print(message, file=sys.stderr, flush=True)
 
-    send_image(sys.argv[2:], sys.argv[1], lambda value, message: show(message), show)
+    print(
+        send_image(
+            sys.argv[2:], sys.argv[1], lambda value, message: show(message), show
+        )
+    )

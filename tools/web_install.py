@@ -210,9 +210,7 @@ fi""",
         if not re.fullmatch("sha256:[a-f0-9]{64}", image):
             raise RuntimeError("Не удалось определить ID образа")
         progress(50, "Проверка наличия образа на площадке")
-        if run(*ssh, f"docker image inspect {image} >/dev/null 2>&1 || echo missing"):
-            progress(50, "Сжатие образа на центре")
-            send_image(ssh, image, progress, log)
+        image = send_image(ssh, image, progress, log)
         progress(82, "Проверка запуска контейнера")
         execute(
             *ssh,
