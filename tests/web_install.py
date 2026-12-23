@@ -1,0 +1,114 @@
+"""Integration with isolated DB, real Unix socket, ssh-keygen, and simulated SSH/Docker."""
+
+import asyncio, json, os, shutil, subprocess, sys, tempfile, time
+from pathlib import Path
+from fastapi import HTTPException
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "server"))
+with tempfile.TemporaryDirectory() as tmp:
+    root = Path(tmp)
+    (root / "server").mkdir()
+    os.chdir(root / "server")
+    from app import main as app
+
+    (root / "server/data/cert.pem").write_text("test-cert")
+    shutil.copytree(
+        ROOT / "tools", root / "tools", ignore=shutil.ignore_patterns("__pycache__")
+    )
+    (root / "state").mkdir()
+    (root / "probe").mkdir()
+    (root / "sshpass").write_text("""#!/bin/sh
+echo "$@" >> args
+read -r pass
+test "$pass" = "test credential" || exit 5
+""")
+    (root / "ssh").write_text("""#!/bin/bash
+echo "$@" >> args
+case "${@: -1}" in
+'uname -m') uname -m ;;
+'sh -s -- '*) grep -q 'Debian' ;;
+*'docker image inspect'*) echo missing ;;
+*'docker load'*) gzip -dc > transferred ;;
+*'data/token.txt'*) cat > received ;;
+*'cert.pem'*) cat > cert ;;
+*) exit 0 ;;
+esac
+""")
+    (root / "docker").write_text("""#!/bin/sh
+case "$1" in
+image) printf 'sha256:%064d' 1 ;;
+save) echo test-archive ;;
+build) exit 0 ;;
+*) exit 1 ;;
+esac
+""")
+    for name in ("docker", "ssh", "sshpass"):
+        (root / name).chmod(0o755)
+    proc = subprocess.Popen(
+        [sys.executable, "tools/web-updater.py"],
+        cwd=root,
+        env=dict(
+            os.environ,
+            PATH=tmp + ":" + os.environ["PATH"],
+            HOME=tmp,
+            SERVER_HOST="192.0.2.1",
+        ),
+    )
+
+    class Request:
+        def __init__(self, ip="192.0.2.9", password="test credential"):
+            self.payload = dict(ip=ip, password=password)
+
+        async def json(self):
+            return self.payload
+
+    def wait(cond):
+        for _ in range(150):
+            if cond():
+                return
+            assert proc.poll() is None
+            time.sleep(0.05)
+        raise AssertionError(app.update_state())
+
+    def denied(request, code):
+        try:
+            asyncio.run(app.install_probe(request))
+        except HTTPException as e:
+            assert e.status_code == code
+        else:
+            raise AssertionError()
+
+    def phase():
+        return app.update_state()["installs"][0]["phase"]
+
+    try:
+        wait(lambda: (root / "server/data/install.sock").exists())
+        denied(Request("localhost"), 400)
+        denied(Request(password="abc\nxyz"), 400)
+        assert asyncio.run(app.install_probe(Request(password="wrong")))["started"]
+        wait(lambda: phase() == "error")
+        assert not app.q("select * from probes").fetchall()
+        assert asyncio.run(app.install_probe(Request()))["started"]
+        wait(lambda: phase() == "done")
+        denied(Request(), 409)
+        token = (root / "received").read_text().strip()
+        assert len(token) > 30
+        assert app.q("select token from probes").fetchone()[0] == app.digest(token)
+        assert (root / "transferred").read_text().strip() == "test-archive"
+        assert (root / "cert").read_text() == "test-cert"
+        assert (root / "state/ssh/192.0.2.9").stat().st_mode & 0o777 == 0o600
+        assert (
+            "root@192.0.2.9 iptv-monitor-probe"
+            in (root / "state/probes.ssh").read_text()
+        )
+        for value in ("test credential", token):
+            assert value not in (root / "args").read_text()
+            assert value not in json.dumps(app.update_state())
+            assert value not in str(list(app.db.iterdump()))
+        print(
+            "Web installation, failure, duplicates, keys, transfer and secret handling OK"
+        )
+    finally:
+        proc.terminate()
+        proc.wait()

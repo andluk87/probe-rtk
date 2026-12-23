@@ -661,6 +661,30 @@
         font-size: 13px;
         padding: 5px 10px;
       }
+      #jobs {
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(min(320px, 100%), 1fr));
+        gap: 12px;
+        margin: 12px 0;
+      }
+      .job-meter {
+        display: grid;
+        gap: 5px;
+        font-size: 12px;
+        margin: 6px 0;
+        min-width: 118px;
+      }
+      .job-meter progress {
+        width: 100%;
+        height: 9px;
+        accent-color: var(--a);
+      }
+      .job-meter.failed {
+        color: #ff8585;
+      }
+      .job-meter.failed progress {
+        accent-color: #ff8585;
+      }
     </style>
   </head>
   <body>
@@ -700,6 +724,22 @@
       <main>
         <section id="guide" hidden>
           <h1>Запуск удалённого пробника</h1>
+          <article>
+            <small>Автоматическая установка</small>
+            <h2>Установка по IP и паролю root</h2>
+            <p>
+              Откройте <a href="#/probes">Пробники</a> и нажмите «Установить
+              пробник». Проверьте адрес новой машины и введите пароль root. При
+              первом подключении SSH служба запоминает ключ хоста автоматически.
+              Ход установки виден в разделе «Пробники». Имя, площадку и
+              интерфейс можно изменить в «Правке» после подключения.
+            </p>
+            <p>
+              На центре требуются служба iptv-updater, sshpass, Docker и
+              корректный SERVER_HOST в server/.env. Остальные шаги на этой
+              странице описывают ручную установку.
+            </p>
+          </article>
           <p>
             Debian 10 и новее · Docker без Compose · команды для Bash под root.
             Для каждой площадки нужна отдельная машина той же архитектуры, что и
@@ -715,11 +755,12 @@ uname -m
 ip -br -4 addr</pre
             >
             <p>
-              Запишите имя интерфейса приёма IPTV, например ens18, и переходите к шагу 2.
-              Установщик определит версию Debian, установит недостающие пакеты
-              и запустит Docker. Нужен вход по SSH под root и доступ к репозиториям
-              для загрузки пакетов. На Debian 10 используется архив Debian.
-              Ниже приведены команды для ручной подготовки.
+              Запишите имя интерфейса приёма IPTV, например ens18, и переходите
+              к шагу 2. Установщик определит версию Debian, установит
+              недостающие пакеты и запустит Docker. Нужен вход по SSH под root и
+              доступ к репозиториям для загрузки пакетов. На Debian 10
+              используется архив Debian. Ниже приведены команды для ручной
+              подготовки.
             </p>
             <details>
               <summary>Debian 11 и новее · чистая система</summary>
@@ -770,8 +811,8 @@ docker build -t iptv-monitor-probe:latest ./probe</pre
             <h2>3. Получите токен</h2>
             <p>
               Войдите как администратор. Откройте
-              <a href="#/probes">Пробники</a> и нажмите «+ Пробник». Укажите
-              уникальное название, площадку и интерфейс из шага 1. Токен
+              <a href="#/probes">Пробники</a> и нажмите «+ Пробник вручную».
+              Укажите уникальное название, площадку и интерфейс из шага 1. Токен
               показывается один раз. Сохраните его в менеджере паролей.
               Копирование команд заменит содержимое буфера обмена. Вставьте
               токен только по запросу установщика.
@@ -826,10 +867,7 @@ docker logs --tail 30 iptv-monitor-probe</pre
             </p>
             <pre>
 cd /opt/iptv-monitor &amp;&amp;
-install -m 644 tools/iptv-updater.service /etc/systemd/system/ &amp;&amp;
-systemctl daemon-reload &amp;&amp;
-systemctl enable --now iptv-updater &amp;&amp;
-systemctl status iptv-updater --no-pager</pre
+bash tools/setup-web-installer.sh</pre
             >
             <details>
               <summary>Настроить вход по ключу на площадку</summary>
@@ -933,6 +971,7 @@ python3 tools/update-probe.py --add "root@$site"</pre
             ><button id="full">⛶ На весь экран</button>
           </div>
           <div id="actions" class="row" style="margin-top: 12px"></div>
+          <div id="jobs" hidden aria-live="polite"></div>
           <div id="polling" hidden></div>
           <div id="tiles"></div>
           <div id="monitorTable" hidden>

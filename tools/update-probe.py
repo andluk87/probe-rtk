@@ -100,11 +100,23 @@ def transfer(host, container, files, check, rollback):
     size = 0
     packed = base64.b64encode(zlib.compress(remote.read_bytes(), 9))
     command = "import base64,zlib;exec(zlib.decompress(base64.b64decode(%r)))" % packed
+    directory = Path(os.environ.get("IPTV_SSH_DIR", ROOT / "state/ssh"))
+    identity = []
+    if re.fullmatch(r"root@[0-9.]+", host):
+        key = directory / host.split("@")[1]
+        if key.is_file():
+            identity = [
+                "-i",
+                str(key),
+                "-oIdentitiesOnly=yes",
+                f"-oUserKnownHostsFile={directory}/known_hosts ~/.ssh/known_hosts",
+            ]
     # SSH handles authentication via the terminal. stdin carries only the update.
     with subprocess.Popen(
         [
             "ssh",
             "-T",
+            *identity,
             *(
                 ["-oBatchMode=yes", "-oStrictHostKeyChecking=yes"]
                 if os.getenv("IPTV_EXPECTED_TOKEN_HASH")

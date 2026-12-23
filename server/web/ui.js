@@ -510,6 +510,59 @@ function updateTimers(el, c, now) {
         : duration(Math.ceil(c.next_poll - now));
   remaining.title = stamp(c.next_poll);
 }
+function progressBar(label, value, max = 100, error = false) {
+  return (
+    '<div class="job-meter' +
+    (error ? " failed" : "") +
+    '"><span>' +
+    esc(label) +
+    '</span><progress aria-label="' +
+    esc(label) +
+    '" max="' +
+    max +
+    '" value="' +
+    value +
+    '"></progress></div>'
+  );
+}
+let queuePeak = 0;
+function jobSummary(updates) {
+  const installs = updates.installs || [];
+  let html = installs
+    .map((j) =>
+      progressBar(
+        j.ip + " · " + j.percent + "% · " + j.message,
+        j.percent,
+        100,
+        j.phase === "error",
+      ),
+    )
+    .join("");
+  const batches = new Map();
+  for (const job of Object.values(updates.jobs || {})) {
+    if (!job.batch) continue;
+    if (!batches.has(job.batch)) batches.set(job.batch, []);
+    batches.get(job.batch).push(job);
+  }
+  for (const batch of batches.values()) {
+    const done = batch.filter(
+      (j) => !["queued", "running"].includes(j.phase),
+    ).length;
+    const failed = batch.filter((j) => j.phase === "error").length;
+    if (batch.length > 1 && done < batch.length)
+      html += progressBar(
+        "Обновление пробников · " +
+          done +
+          " из " +
+          batch.length +
+          " · ошибок " +
+          failed,
+        done,
+        batch.length,
+      );
+  }
+  return html;
+}
 function render() {
   const [route, ...parts] = location.hash.slice(2).split("/");
   const id = parts.join("/");
@@ -540,9 +593,15 @@ function render() {
   let { channels, settings, probes: sites } = state;
   const opened = page === 2 && !!id;
   $("pollAll").hidden = opened;
-  $("queueCount").textContent = opened
+  const waiting = channels.filter((c) => c.queued).length;
+  queuePeak = Math.max(queuePeak, waiting);
+  $("queueCount").innerHTML = opened
     ? ""
-    : "В очереди — " + channels.filter((c) => c.queued).length;
+    : waiting
+      ? progressBar("В очереди — " + waiting, queuePeak - waiting, queuePeak)
+      : "Очередь пуста";
+  if (!waiting) queuePeak = 0;
+  $("jobs").hidden = page !== 1 || !admin;
   const tabular = $("layout").value === "table";
   const showTable = page === 0 && tabular;
   $("sort").hidden = showTable;
@@ -690,6 +749,7 @@ function render() {
         "</div>";
   } else if (page === 1) {
     const { ready, targets = [], jobs = {} } = state.updates || {};
+    if (admin) $("jobs").innerHTML = jobSummary(state.updates || {});
     const busy = (job) => ["queued", "running"].includes(job?.phase);
     const eligible = (p) =>
       !p.revoked && targets.includes(jobs[p.id]?.target) && !busy(jobs[p.id]);
@@ -710,6 +770,26 @@ function render() {
         '">' +
         esc(status) +
         "</span>" +
+        (job && job.phase !== "idle" && job.message !== "Установка"
+          ? progressBar(
+              job.phase === "running"
+                ? "Выполняется"
+                : job.phase === "queued"
+                  ? "Ожидание"
+                  : job.phase === "error"
+                    ? "Ошибка"
+                    : "Завершено",
+              job.phase === "queued"
+                ? 0
+                : job.phase === "running"
+                  ? job.message === "Проверка версии"
+                    ? 1
+                    : 2
+                  : 3,
+              3,
+              job.phase === "error",
+            )
+          : "") +
         (job?.updated
           ? "<br><small>" +
             esc(new Date(job.updated * 1000).toLocaleString("ru-RU")) +
@@ -722,7 +802,8 @@ function render() {
     }
     $("actions").innerHTML =
       (admin
-        ? btn("probe", "+ Пробник", "", "primary") +
+        ? btn("install-probe", "Установить пробник", "", "primary") +
+          btn("probe", "+ Пробник вручную") +
           (!ready
             ? '<a href="#/probe-setup">Служба обновлений недоступна</a>'
             : total
@@ -845,7 +926,8 @@ function modal(title, body, submit) {
     try {
       let result = await submit(Object.fromEntries(new FormData(f)));
       $("dialog").close();
-      if (result?.token) token(result.token);
+      if (result?.started) notify("Установка запущена");
+      else if (result?.token) token(result.token);
       else if (result?.imported)
         notify("Добавлено каналов — " + result.imported);
       else notify("Сохранено");
@@ -915,6 +997,45 @@ document.addEventListener("click", async (e) => {
   let p = probes[i] || {},
     c = state.channels.find((x) => x.id === i) || {},
     choices = state.probes.map((x) => [x.id, x.name + " · " + x.site]);
+  if (a === "install-probe") {
+    modal(
+      "Установить пробник",
+      '<p class="wide">Новая машина с Debian 10 или новее. Первый ключ хоста SSH принимается автоматически. Проверьте IP перед запуском. На пробнике будет настроен вход по ключу центра.</p>' +
+        field(
+          "ip",
+          "IPv4 пробника",
+          "",
+          "text",
+          'required autocomplete="off" placeholder="192.168.1.10"',
+        ) +
+        field(
+          "password",
+          "Пароль root",
+          "",
+          "password",
+          'required autocomplete="off" maxlength="512"',
+        ),
+      async (b) => {
+        const button = $("edit").querySelector("button.primary");
+        button.disabled = true;
+        try {
+          return await api("/api/install", b);
+        } finally {
+          button.disabled = false;
+        }
+      },
+    );
+    $("edit").querySelector("button.primary").textContent = "Установить";
+    $("dialog").addEventListener(
+      "close",
+      () => {
+        const input = $("edit").querySelector("input[type=password]");
+        if (input) input.value = "";
+      },
+      { once: true },
+    );
+    return;
+  }
   if (a === "deploy") {
     const label =
       i === "all" ? "все доступные пробники с привязкой SSH" : p.name;

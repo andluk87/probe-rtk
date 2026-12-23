@@ -4,13 +4,15 @@ After=network-online.target docker.service
 
 [Service]
 WorkingDirectory=/opt/iptv-monitor
+EnvironmentFile=-/opt/iptv-monitor/server/.env
+Environment=BUILDX_CONFIG=/opt/iptv-monitor/state/buildx
 ExecStart=/usr/bin/python3 -u tools/web-updater.py
 Restart=always
 RestartSec=5
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
-ReadWritePaths=/opt/iptv-monitor/server/data /opt/iptv-monitor/.git
+ReadWritePaths=/opt/iptv-monitor/state /opt/iptv-monitor/server/data /opt/iptv-monitor/.git
 ProtectHome=read-only
 UMask=0077
 

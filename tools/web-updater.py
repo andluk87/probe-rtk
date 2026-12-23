@@ -11,6 +11,7 @@ import sys
 import tempfile
 import time
 import threading
+import web_install
 
 ROOT = Path(__file__).resolve().parents[1]
 cli = runpy.run_path(str(ROOT / "tools/update-probe.py"))
@@ -72,7 +73,11 @@ def deploy(pair, token, files):
                 "--container",
                 pair[1],
             ],
-            env=dict(os.environ, IPTV_EXPECTED_TOKEN_HASH=token),
+            env=dict(
+                os.environ,
+                IPTV_EXPECTED_TOKEN_HASH=token,
+                IPTV_SSH_DIR=str(ROOT / "state/ssh"),
+            ),
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             timeout=180,
@@ -121,6 +126,10 @@ def main():
     q(
         "update deployments set phase='error', message='Служба была остановлена' where phase='running'"
     )
+    q(
+        "update installations set phase='error', message='Установка прервана перезапуском службы' where phase='running'"
+    )
+    threading.Thread(target=web_install.serve, daemon=True).start()
     threading.Thread(target=heartbeat, daemon=True).start()
     batch = None
     while True:

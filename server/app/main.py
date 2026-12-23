@@ -32,6 +32,7 @@ create trigger if not exists remove_channel_link after delete on channels
 begin
     delete from channel_links where channel=old.id;
 end;
+create table if not exists installations(ip text primary key,percent integer,message text,phase text,updated real);
 create table if not exists updater(id integer primary key,beat real,targets text);
 create table if not exists deployments(probe text primary key,target text unique,phase text,message text,updated real,batch text);
 create table if not exists settings(id integer primary key,body);
@@ -286,9 +287,64 @@ def update_state():
     row = q("select * from updater where id=1").fetchone()
     return dict(
         ready=bool(row and time.time() - row["beat"] < 15),
+        installs=[
+            dict(x)
+            for x in q("select * from installations order by updated desc limit 5")
+        ],
         targets=json.loads(row["targets"]) if row else [],
         jobs={r["probe"]: dict(r) for r in q("select * from deployments")},
     )
+
+
+@app.post("/api/install", dependencies=[Depends(admin)])
+async def install_probe(r: Request):
+    # Avoid validation errors that echo credential fields in response bodies.
+    try:
+        body = await r.json()
+        address = ipaddress.IPv4Address(str(body["ip"]))
+        password = body["password"]
+        if (
+            address.is_loopback
+            or address.is_multicast
+            or address.is_unspecified
+            or address.is_reserved
+            or address.is_link_local
+        ):
+            raise ValueError()
+        if (
+            not isinstance(password, str)
+            or not 1 <= len(password) <= 512
+            or any(c in password for c in "\n\r\0")
+        ):
+            raise ValueError()
+    except (ValueError, TypeError, KeyError):
+        raise HTTPException(400, "Проверьте IPv4 и пароль root")
+    try:
+        reader, writer = await asyncio.wait_for(
+            asyncio.open_unix_connection(str(data / "install.sock")), 3
+        )
+        try:
+            writer.write(
+                json.dumps(
+                    dict(ip=str(address), password=password), ensure_ascii=False
+                ).encode()
+                + b"\n"
+            )
+            await writer.drain()
+            result = await asyncio.wait_for(reader.read(64), 6)
+        finally:
+            writer.close()
+    except (OSError, TimeoutError):
+        raise HTTPException(503, "Проверьте службу iptv-updater на центре")
+    if result != b"ok":
+        raise HTTPException(
+            409,
+            {
+                b"busy": "Дождитесь окончания установки",
+                b"exists": "Адрес уже привязан к пробнику",
+            }.get(result, "Не удалось начать установку"),
+        )
+    return {"started": True}
 
 
 class Binding(BaseModel):
