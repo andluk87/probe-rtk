@@ -22,6 +22,10 @@ with tempfile.TemporaryDirectory() as tmp:
 echo "$@" >> args
 read -r pass
 test "$pass" = "test credential" || exit 5
+if [ -f simulate ]; then
+  for arg do last="$arg"; done
+  printf '%s' "$last" | sed "s|/opt/iptv-monitor|$PWD/site|g;s|/etc/os-release|$PWD/release|g;s|^userid=.*|userid=0|" | sh
+fi
 """)
     (root / "ssh").write_text("""#!/bin/bash
 echo "$@" >> args
@@ -93,6 +97,18 @@ esac
         assert asyncio.run(app.install_probe(Request(password="wrong")))["started"]
         wait(lambda: phase() == "error")
         assert not app.q("select * from probes").fetchall()
+        (root / "simulate").touch()
+        (root / "release").write_text("ID=debian\nVERSION_ID=12\n")
+        (root / "site/probe/data").mkdir(parents=True)
+        (root / "site/probe/data/token.txt").write_text("do-not-log")
+        asyncio.run(app.install_probe(Request()))
+        wait(lambda: phase() == "error")
+        checks = asyncio.run(app.joblog("install", "192.0.2.9"))
+        output = "\n".join(r["line"] for r in checks)
+        assert "VERSION_ID=12" in output and "Код завершения: 47" in output, output
+        assert "do-not-log" not in output and "Уже существует" in output
+        (root / "site/probe/data/token.txt").unlink()
+
         assert asyncio.run(app.install_probe(Request()))["started"]
         wait(lambda: phase() == "error")
         key = app.q("select id from probes").fetchone()[0]

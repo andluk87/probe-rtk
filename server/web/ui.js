@@ -533,6 +533,7 @@ function showJobLog(kind, subject) {
     (install ? "Журнал установки · " : "Журнал обновления · ") + esc(name),
     '<small class="wide" id="logInfo">Загрузка…</small><pre class="wide" id="jobLog" tabindex="0"></pre>' +
       '<div class="row"><label><input id="followLog" type="checkbox" checked> Автопрокрутка</label>' +
+      '<button type="button" id="saveLog" disabled>Скачать .txt</button>' +
       (install ? btn("retry-install", "Повторить установку", subject) : "") +
       "</div>",
   );
@@ -541,6 +542,17 @@ function showJobLog(kind, subject) {
     follow = $("followLog");
   const retry = $("edit").querySelector('[data-action="retry-install"]');
   if (retry) retry.hidden = true;
+  const save = $("saveLog");
+  save.onclick = () => {
+    const file = new Blob([box.textContent], {
+      type: "text/plain;charset=utf-8",
+    });
+    const link = document.createElement("a");
+    link.href = URL.createObjectURL(file);
+    link.download = kind + "-" + subject + ".txt";
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(link.href), 10000);
+  };
   let cursor = 0;
   async function poll() {
     if (!box.isConnected || !$("dialog").open) return;
@@ -562,13 +574,21 @@ function showJobLog(kind, subject) {
           document.createTextNode(stamp(row.stamp) + "  " + row.line + "\n"),
         );
         cursor = row.seq;
-        if (box.childNodes.length > 500) box.firstChild.remove();
       }
       if (lines.length && follow.checked) box.scrollTop = box.scrollHeight;
+      if (lines.length === 500) {
+        info.textContent =
+          "Загрузка журнала · " + box.childNodes.length + " строк";
+        save.disabled = true;
+        return setTimeout(poll, 0);
+      }
+      save.disabled = !cursor;
       info.textContent =
         (job?.message || "Журнал") +
         " · " +
-        (cursor ? "последние 500 строк" : "ожидание записей");
+        (cursor
+          ? "Строк в журнале — " + box.childNodes.length
+          : "ожидание записей");
     } catch (error) {
       info.textContent = error.message;
     }

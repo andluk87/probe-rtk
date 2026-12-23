@@ -1,5 +1,6 @@
 """Bounded administrator logs. Never record argv, environment or stdin."""
 
+from contextlib import contextmanager
 import os
 import re
 import sqlite3
@@ -16,9 +17,15 @@ class Journal:
         self.kind = kind
         self.key = key
         self.secrets = list(secrets)
+        with sqlite3.connect(DB) as db:
+            db.execute(
+                "delete from joblog where kind=? and subject=? and stamp<?",
+                (kind, key, time.time() - 30 * 86400),
+            )
+        db.close()
 
     def __call__(self, line):
-        text = line.strip()
+        text = line.rstrip("\r\n")
         if not text:
             return
         for secret in self.secrets:
@@ -28,21 +35,36 @@ class Journal:
         text = re.sub(
             r"(?i)(password|authorization|token|пароль)\s*[:=].*", r"\1=[скрыто]", text
         )
-        text = re.sub(r"[A-Za-z0-9_+/=-]{40,}", "[скрыто]", text)
+        text = re.sub(r"[A-Za-z0-9_+=-]{40,}", "[скрыто]", text)
         try:
             db = sqlite3.connect(DB)
             with db:
                 db.execute(
                     "insert into joblog(kind,subject,stamp,line) values(?,?,?,?)",
-                    (self.kind, self.key, time.time(), text[:1000]),
-                )
-                db.execute(
-                    "delete from joblog where kind=? and subject=? and seq <= (select seq from joblog where kind=? and subject=? order by seq desc limit 1 offset 500)",
-                    (self.kind, self.key) * 2,
+                    (self.kind, self.key, time.time(), text),
                 )
             db.close()
         except sqlite3.Error:
             print("Ошибка записи журнала", flush=True)
+
+
+@contextmanager
+def diagnostic_pipe(log):
+    """Stream diagnostics separately from binary or machine-readable stdout."""
+    r, w = os.pipe()
+
+    def read():
+        with os.fdopen(r, "rb") as source:
+            for raw in source:
+                log(raw.decode(errors="replace"))
+
+    thread = threading.Thread(target=read, daemon=True)
+    thread.start()
+    try:
+        yield w
+    finally:
+        os.close(w)
+        thread.join()
 
 
 def stream(cmd, log, *, data=None, timeout=120, env=None):
@@ -59,7 +81,7 @@ def stream(cmd, log, *, data=None, timeout=120, env=None):
 
         def read():
             for raw in iter(process.stdout.readline, b""):
-                line = raw.decode(errors="replace").strip()
+                line = raw.decode(errors="replace").rstrip("\r\n")
                 log(line)
                 lines.append(line)
                 if len(lines) > 200:
@@ -79,5 +101,6 @@ def stream(cmd, log, *, data=None, timeout=120, env=None):
             os.killpg(process.pid, 9)
             raise
         finally:
-            reader.join(5)
+            reader.join()
+    log(f"Код завершения: {code}")
     return subprocess.CompletedProcess(cmd, code, "\n".join(lines))

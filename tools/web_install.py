@@ -1,7 +1,7 @@
 """One interactive provisioning job at a time, with no persistent passwords."""
 
 import hashlib
-from joblog import Journal, stream
+from joblog import Journal, diagnostic_pipe, stream
 import ipaddress
 import json
 import os
@@ -24,34 +24,29 @@ NAME = "iptv-monitor-probe"
 DIR = "/opt/iptv-monitor/probe"
 
 
-def run(*cmd, data=None, timeout=120):
-    return (
-        sp.run(
-            cmd,
-            input=data or b"",
-            stdout=sp.PIPE,
-            stderr=sp.DEVNULL,
-            check=True,
-            timeout=timeout,
-        )
-        .stdout.decode()
-        .strip()
-    )
-
-
-def send_image(ssh, progress):
-    with tempfile.TemporaryFile() as archive:
-        with sp.Popen(["docker", "save", IMAGE], stdout=sp.PIPE) as source:
-            sp.run(["gzip", "-1"], stdin=source.stdout, stdout=archive, check=True)
+def send_image(ssh, progress, log):
+    log("+ docker save " + IMAGE + " | gzip -1")
+    with tempfile.TemporaryFile() as archive, diagnostic_pipe(log) as diagnostics:
+        with sp.Popen(
+            ["docker", "save", IMAGE], stderr=diagnostics, stdout=sp.PIPE
+        ) as source:
+            sp.run(
+                ["gzip", "-1"],
+                stdin=source.stdout,
+                stdout=archive,
+                stderr=diagnostics,
+                check=True,
+            )
             if source.wait():
                 raise RuntimeError("Не удалось сохранить образ")
         size = archive.tell()
         archive.seek(0)
+        log("+ gzip -dc | docker load")
         with sp.Popen(
             [*ssh, "set -e; gzip -dc | docker load"],
             stdin=sp.PIPE,
-            stdout=sp.DEVNULL,
-            stderr=sp.DEVNULL,
+            stdout=diagnostics,
+            stderr=diagnostics,
         ) as target:
             last = -1
             while True:
@@ -69,6 +64,19 @@ def send_image(ssh, progress):
 
 
 def provision(db, ip, password, progress, log, previous):
+    def run(*cmd, private=False):
+        with diagnostic_pipe(log) as diagnostics:
+            result = sp.run(
+                cmd, stdin=sp.DEVNULL, stdout=sp.PIPE, stderr=diagnostics, timeout=120
+            )
+        output = result.stdout.decode(errors="replace").strip()
+        if output and not private:
+            for line in output.splitlines():
+                log(line)
+        log(f"{cmd[0]} · код завершения: {result.returncode}")
+        result.check_returncode()
+        return output
+
     def execute(*args, data=None, timeout=120):
         stream(args, log, data=data, timeout=timeout).check_returncode()
 
@@ -91,7 +99,7 @@ def provision(db, ip, password, progress, log, previous):
     key = keys / ip
     if not key.exists():
         run("ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(key))
-    pub = run("ssh-keygen", "-y", "-f", str(key)).split()
+    pub = run("ssh-keygen", "-y", "-f", str(key), private=True).split()
     if pub[0] != "ssh-ed25519" or not re.fullmatch("[A-Za-z0-9+/=]+", pub[1]):
         raise RuntimeError("Ошибка ключа SSH")
     pub = "restrict ssh-ed25519 " + pub[1] + " iptv-monitor"
@@ -118,32 +126,57 @@ def provision(db, ip, password, progress, log, previous):
         host,
     ]
     check = """set -eu
-test "$(id -u)" = 0
-test ! -e /opt/iptv-monitor/server
-test ! -e /opt/iptv-monitor/probe/data/token.txt
+fail() { echo "ОШИБКА: $2" >&2; exit "$1"; }
+echo '+ id -u'
+userid=$(id -u)
+echo "$userid"
+test "$userid" = 0 || fail 41 "SSH-сессия открыта без прав root"
+echo '+ cat /etc/os-release'
+test -r /etc/os-release || fail 42 "Файл /etc/os-release недоступен"
+cat /etc/os-release
 . /etc/os-release
-test "$ID" = debian
-test "${VERSION_ID%%.*}" -ge 10
+test "${ID:-}" = debian || fail 43 "Требуется Debian, обнаружена ОС ${ID:-неизвестно}"
+major=${VERSION_ID:-}
+major=${major%%.*}
+case "$major" in ''|*[!0-9]*) fail 44 "Не удалось определить версию Debian";; esac
+test "$major" -ge 10 || fail 45 "Обнаружен Debian $major, требуется версия 10 или новее"
+echo '+ test ! -e /opt/iptv-monitor/server'
+test ! -e /opt/iptv-monitor/server || fail 46 "Обнаружен каталог центрального сервера /opt/iptv-monitor/server"
+if test RETRY = no; then
+  echo '+ test ! -e /opt/iptv-monitor/probe/data/token.txt'
+  test ! -e /opt/iptv-monitor/probe/data/token.txt || fail 47 "Уже существует /opt/iptv-monitor/probe/data/token.txt. Проверьте прежнюю установку."
+fi
+echo '+ mkdir -p ~/.ssh && touch ~/.ssh/authorized_keys'
 umask 077
-mkdir -p "$HOME/.ssh"
-touch "$HOME/.ssh/authorized_keys"
-grep -Fqx 'KEY' "$HOME/.ssh/authorized_keys" || printf '%s\\n' 'KEY' >> "$HOME/.ssh/authorized_keys"
-""".replace("KEY", pub)
-    if previous:
-        check = check.replace("test ! -e /opt/iptv-monitor/probe/data/token.txt", "")
+mkdir -p "$HOME/.ssh" || fail 48 "Не удалось создать ~/.ssh"
+touch "$HOME/.ssh/authorized_keys" || fail 49 "Нет доступа к ~/.ssh/authorized_keys"
+if grep -Fqx 'KEY' "$HOME/.ssh/authorized_keys"; then
+  echo 'Публичный ключ центра уже установлен'
+else
+  printf '%s\\n' 'KEY' >> "$HOME/.ssh/authorized_keys" || fail 50 "Ошибка записи ключа"
+  echo 'Публичный ключ центра добавлен'
+fi
+""".replace("RETRY", "yes" if previous else "no").replace("KEY", pub)
+    log("+ ssh " + host + " (проверка Debian и настройка ключа)")
     try:
-        # Never capture output during password authentication.
-        run(*auth, check, data=(password + "\n").encode())
+        execute(*auth, check, data=(password + "\n").encode())
     except sp.CalledProcessError as e:
-        if e.returncode == 5:
-            raise RuntimeError("SSH отклонил пароль root")
-        if e.returncode in (6, 7):
-            raise RuntimeError("Проверьте ключ хоста SSH")
-        if e.returncode == 1:
-            raise RuntimeError(
-                "Проверьте Debian 10+ и отсутствие существующей установки"
-            )
-        raise RuntimeError("Проверьте IP, пароль root, доступ SSH и ключ хоста")
+        reason = {
+            5: "SSH отклонил пароль root",
+            6: "Неизвестный ключ хоста SSH",
+            7: "Изменился ключ хоста SSH",
+            41: "Нет прав root",
+            42: "Не читается /etc/os-release",
+            43: "На машине установлена другая ОС",
+            44: "Не определена версия Debian",
+            45: "Требуется Debian 10 или новее",
+            46: "На машине найден каталог центрального сервера",
+            47: "На площадке уже есть файл token.txt",
+            48: "Нет доступа к ~/.ssh",
+            49: "Недоступен authorized_keys",
+            50: "Не удалось добавить ключ центра",
+        }.get(e.returncode, "Ошибка SSH или удалённой команды")
+        raise RuntimeError(f"{reason} (код {e.returncode})") from None
     del password
     ssh = [
         *opts,
@@ -155,6 +188,7 @@ grep -Fqx 'KEY' "$HOME/.ssh/authorized_keys" || printf '%s\\n' 'KEY' >> "$HOME/.
         host,
     ]
     progress(12, "Проверка входа по ключу и архитектуры")
+    log("+ uname -m")
     machine = run(*ssh, "uname -m")
     if machine not in ("x86_64", "aarch64") or machine != os.uname().machine:
         raise RuntimeError("Архитектуры центра и пробника различаются")
@@ -178,6 +212,7 @@ fi
 if docker container inspect {NAME} >/dev/null 2>&1; then
   docker inspect -f 'mount={{{{range .Mounts}}}}{{{{if eq .Destination "/app/data"}}}}{{{{.Source}}}}{{{{end}}}}{{{{end}}}}' {NAME}
 fi""",
+            private=True,
         ).splitlines()
         if (
             not state
@@ -192,13 +227,15 @@ fi""",
         log("Повторная установка с сохранением записи пробника")
     else:
         progress(20, "Подготовка Debian и установка пакетов")
+        log("+ sh -x tools/prepare-probe.sh " + machine)
         execute(
             *ssh,
             "sh -s -- " + machine,
-            data=(ROOT / "tools/prepare-probe.sh").read_bytes(),
+            data=b"set -x\n" + (ROOT / "tools/prepare-probe.sh").read_bytes(),
             timeout=1800,
         )
     progress(32, "Проверка сертификата и связи с центром")
+    log("+ curl --cacert " + DIR + "/data/cert.pem " + url + "/")
     execute(
         *ssh,
         f"umask 077; cat > {DIR}/data/cert.pem && curl -fsS --max-time 20 --cacert {DIR}/data/cert.pem -o /dev/null {url}/",
@@ -206,6 +243,7 @@ fi""",
     )
     if not exists:
         progress(40, "Сборка образа на центре")
+        log("+ docker build -t " + IMAGE + " ./probe")
         execute("docker", "build", "-t", IMAGE, str(ROOT / "probe"), timeout=1800)
         image = run("docker", "image", "inspect", "-f", "{{.Id}}", IMAGE)
         if not re.fullmatch("sha256:[a-f0-9]{64}", image):
@@ -213,7 +251,7 @@ fi""",
         progress(50, "Проверка наличия образа на площадке")
         if run(*ssh, f"docker image inspect {image} >/dev/null 2>&1 || echo missing"):
             progress(50, "Сжатие образа на центре")
-            send_image(ssh, progress)
+            send_image(ssh, progress, log)
         progress(82, "Проверка запуска контейнера")
         execute(
             *ssh,
@@ -253,6 +291,7 @@ fi""",
             start = f"docker restart {NAME}"
         else:
             start = f"docker run -d --name {NAME} --restart unless-stopped --network host --cap-drop ALL --security-opt no-new-privileges:true -v {DIR}/data:/app/data -e PROBE_TOKEN_FILE=/app/data/token.txt -e SERVER_URL={url} {image}"
+        log("+ " + start)
         write = "set -C; cat > data/token.txt; set +C" if token else ""
         execute(
             *ssh,
@@ -266,7 +305,7 @@ for i in $(seq 1 40); do
   if docker logs --since "$since" {NAME} 2>&1 | grep -q '^Connected$'; then echo Connected; exit 0; fi
   sleep 1
 done
-docker logs --since "$since" --tail 12 {NAME} 2>&1
+docker logs --since "$since" {NAME} 2>&1
 exit 1""",
             data=(token + "\n").encode() if token else None,
         )
@@ -362,6 +401,12 @@ def handle(client, lock):
                     if isinstance(exc, RuntimeError)
                     else "Ошибка на этапе «" + row[1] + "»"
                 )
+                if isinstance(exc, sp.CalledProcessError):
+                    message += f" · код {exc.returncode}"
+                elif isinstance(exc, sp.TimeoutExpired):
+                    message += f" · время ожидания истекло ({exc.timeout} с)"
+                elif isinstance(exc, OSError):
+                    message += f" · {exc.strerror or type(exc).__name__}"
                 if isinstance(exc, FileNotFoundError) and exc.filename == "sshpass":
                     message = "Установите sshpass на центральном сервере"
                 if prev:
